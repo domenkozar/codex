@@ -14,6 +14,76 @@ use tempfile::tempdir;
 use codex_keyring_store::tests::MockKeyringStore;
 use keyring::Error as KeyringError;
 
+#[test]
+fn secretspec_mode_does_not_read_write_or_delete_fallback_credentials() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let fallback = create_auth_storage(
+        home.path().to_path_buf(),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::default(),
+    );
+    let auth = auth_with_prefix("fixture");
+    fallback.save(&auth)?;
+
+    let secretspec = create_auth_storage(
+        home.path().to_path_buf(),
+        AuthCredentialsStoreMode::SecretSpec,
+        AuthKeyringBackendKind::default(),
+    );
+    assert_eq!(
+        secretspec.load().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(secretspec.save(&auth_with_prefix("new")).is_err());
+    assert!(secretspec.delete().is_err());
+    assert_eq!(fallback.load()?, Some(auth));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an installed SecretSpec resolver; set CODEX_TEST_SECRETSPEC to its absolute path"]
+async fn secretspec_login_storage_rejects_stale_refreshes_after_logout() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let executable = std::env::var("CODEX_TEST_SECRETSPEC")?;
+    let fixture = home.path().join("synthetic.env");
+    File::create(&fixture)?;
+    let provider = format!("dotenv://{}", fixture.display());
+    std::fs::write(
+        home.path().join("secretspec-credentials.toml"),
+        format!(
+            "executable = {}\nprovider = {}\n",
+            json!(executable),
+            json!(provider)
+        ),
+    )?;
+    let open = || {
+        create_auth_storage(
+            home.path().to_path_buf(),
+            AuthCredentialsStoreMode::SecretSpec,
+            AuthKeyringBackendKind::default(),
+        )
+    };
+    let login = auth_with_prefix("first");
+    let updated = auth_with_prefix("refreshed");
+    let storage = open();
+    storage.save(&login)?;
+    assert_eq!(open().load()?, Some(login.clone()));
+    open().compare_and_save(&login, &updated)?;
+    assert!(
+        crate::logout_with_revoke(
+            home.path(),
+            AuthCredentialsStoreMode::SecretSpec,
+            AuthKeyringBackendKind::default(),
+            &crate::test_support::transport_default_auth_route_config(),
+        )
+        .await?
+    );
+    assert!(storage.compare_and_save(&updated, &login).is_err());
+    assert_eq!(open().load()?, None);
+    assert!(!get_auth_file(home.path()).exists());
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn file_storage_creates_dangling_symlink_target_and_rejects_cycles() -> anyhow::Result<()> {

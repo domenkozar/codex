@@ -1701,7 +1701,7 @@ impl RmcpClient {
                     // no credentials and therefore could not pin a store with this attribution.
                     let originator = *originator;
                     let load = move || -> Result<Option<ResolvedOAuthTokens>> {
-                        if let Some(store) = pinned_credential_store.get().copied() {
+                        if let Some(store) = pinned_credential_store.get().cloned() {
                             // Rebuilds reread the source selected during first construction. Only
                             // initial construction below evaluates configured store policy.
                             return store
@@ -1722,13 +1722,18 @@ impl RmcpClient {
                                 if let Some(resolved) = tokens.as_ref() {
                                     // Retries and session recovery rebuild this transport. Pin the
                                     // first concrete source so Auto is not reevaluated mid-client.
-                                    pinned_credential_store.set(resolved.store).map_err(|_| {
+                                    pinned_credential_store.set(resolved.store.clone()).map_err(|_| {
                                         anyhow!(
                                             "OAuth credential store pinned concurrently for MCP server `{oauth_server_name}`"
                                         )
                                     })?;
                                 }
                                 Ok(tokens)
+                            }
+                            Err(err)
+                                if oauth_store_mode == OAuthCredentialsStoreMode::SecretSpec =>
+                            {
+                                Err(err)
                             }
                             Err(err) => {
                                 warn!(
@@ -2436,7 +2441,7 @@ async fn create_oauth_transport_and_runtime(
         McpOAuthRefreshMode::Coordinated if !use_stored_access_token_only => {
             let store = OAuthCredentialStore::new(
                 initial_tokens.clone(),
-                credential_store,
+                credential_store.clone(),
                 DefaultKeyringStore,
                 oauth_config.cloned(),
             );

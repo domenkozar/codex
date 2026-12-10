@@ -5,6 +5,7 @@
 use super::CredentialBrokerProjectState;
 use super::local;
 use super::project_trust_key;
+use super::sanitize_project_auth_stores;
 use super::sanitize_project_config;
 use crate::CONFIG_TOML_FILE;
 use crate::ConfigLayerSource;
@@ -21,6 +22,28 @@ use pretty_assertions::assert_eq;
 use std::collections::HashMap;
 use tempfile::tempdir;
 use toml::Value as TomlValue;
+
+#[test]
+fn project_cannot_select_or_override_secretspec_credential_storage() -> anyhow::Result<()> {
+    let mut project: TomlValue = toml::from_str(
+        r#"
+cli_auth_credentials_store = "file"
+mcp_oauth_credentials_store = "secretspec"
+model = "local-model"
+"#,
+    )?;
+    assert_eq!(
+        sanitize_project_auth_stores(&mut project, &["cli_auth_credentials_store"]),
+        vec!["cli_auth_credentials_store", "mcp_oauth_credentials_store"],
+    );
+    assert_eq!(project, toml::from_str(r#"model = "local-model""#)?);
+
+    let mut project: TomlValue = toml::from_str(r#"cli_auth_credentials_store = "file""#)?;
+    let original = project.clone();
+    assert!(sanitize_project_auth_stores(&mut project, &[]).is_empty());
+    assert_eq!(project, original);
+    Ok(())
+}
 
 #[tokio::test]
 async fn project_layers_disabled_when_untrusted_or_unknown() -> std::io::Result<()> {

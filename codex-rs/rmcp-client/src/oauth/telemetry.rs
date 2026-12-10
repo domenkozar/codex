@@ -53,10 +53,11 @@ pub(super) fn keyring(kind: AuthKeyringBackendKind) -> Store {
     }
 }
 
-pub(super) fn store(store: ResolvedOAuthCredentialStore) -> Store {
-    match store.backend {
+pub(super) fn store(store: &ResolvedOAuthCredentialStore) -> Store {
+    match &store.backend {
         Backend::File => Store::File,
-        Backend::Keyring(kind) => keyring(kind),
+        Backend::Keyring(kind) => keyring(*kind),
+        Backend::SecretSpec(_) => Store::SecretSpec,
     }
 }
 
@@ -68,20 +69,20 @@ pub(super) fn policy(
     StorageTelemetry::new(
         CredentialKind::Mcp,
         store_mode(mode),
-        keyring(kind),
+        selected_store(mode, kind),
         operation,
         AuthStorageOriginator::current(),
     )
 }
 
 pub(super) fn resolved(
-    source: ResolvedOAuthCredentialStore,
+    source: &ResolvedOAuthCredentialStore,
     operation: Operation,
 ) -> StorageTelemetry {
     StorageTelemetry::new(
         CredentialKind::Mcp,
         store_mode(source.mode),
-        keyring(source.kind),
+        selected_store(source.mode, source.kind),
         operation,
         source.originator,
     )
@@ -93,5 +94,14 @@ fn store_mode(mode: EnabledStoreMode) -> StoreMode {
         EnabledStoreMode::File => StoreMode::File,
         EnabledStoreMode::Auto => StoreMode::Auto,
         EnabledStoreMode::Keyring => StoreMode::Keyring,
+        EnabledStoreMode::SecretSpec => StoreMode::SecretSpec,
+    }
+}
+
+fn selected_store(mode: EnabledStoreMode, kind: AuthKeyringBackendKind) -> Store {
+    if mode == EnabledStoreMode::SecretSpec {
+        Store::SecretSpec
+    } else {
+        keyring(kind)
     }
 }

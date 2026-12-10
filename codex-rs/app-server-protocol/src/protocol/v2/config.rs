@@ -477,6 +477,7 @@ pub enum CliAuthCredentialsStoreMode {
     Keyring,
     Auto,
     Ephemeral,
+    SecretSpec,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

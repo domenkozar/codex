@@ -174,6 +174,7 @@ fn storage_metrics_distinguish_explicit_file_from_secure_failure_fallback() -> a
                 AuthCredentialsStoreMode::Keyring => "keyring",
                 AuthCredentialsStoreMode::File => "file",
                 AuthCredentialsStoreMode::Ephemeral => "ephemeral",
+                AuthCredentialsStoreMode::SecretSpec => "secret_spec",
             };
             let tags: BTreeMap<String, String> = BTreeMap::from([
                 ("credential_kind".into(), "codex".into()),

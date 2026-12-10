@@ -44,7 +44,7 @@ fn policy_and_pinned_operations_keep_distinct_outcomes_and_originator() -> Resul
             )
         })?
         .unwrap();
-    let snapshot = StoredOAuthCredentialSnapshot::new(resolved.tokens, resolved.store);
+    let snapshot = StoredOAuthCredentialSnapshot::new(resolved.tokens, resolved.store.clone());
     store.set_error(
         &key,
         KeyringError::PlatformFailure(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),

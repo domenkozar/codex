@@ -300,6 +300,7 @@ pub struct ConfigToml {
     /// file (default): Use a file in the Codex home directory.
     /// keyring: Use an OS-specific keyring service.
     /// auto: Use the keyring if available, otherwise use a file.
+    /// secretspec: Use the SecretSpec provider configured in CODEX_HOME.
     #[serde(default)]
     pub cli_auth_credentials_store: Option<AuthCredentialsStoreMode>,
 
@@ -319,6 +320,7 @@ pub struct ConfigToml {
     /// file: Use a file in the Codex home directory.
     /// auto (default): Use the OS-specific keyring service if available, otherwise use a file.
     /// disabled: Skip local credential reads, writes, deletes, and OAuth login.
+    /// secretspec: Use the SecretSpec provider configured in CODEX_HOME.
     #[serde(default)]
     pub mcp_oauth_credentials_store: Option<OAuthCredentialsStoreMode>,
 

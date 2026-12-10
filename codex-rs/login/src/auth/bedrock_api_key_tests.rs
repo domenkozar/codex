@@ -124,7 +124,7 @@ async fn logout_removes_bedrock_auth() -> anyhow::Result<()> {
         AuthCredentialsStoreMode::File,
         AuthKeyringBackendKind::default(),
     )?;
-    let auth_manager = AuthManager::new(
+    let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
         /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
@@ -155,7 +155,7 @@ async fn access_keys_auth_round_trips_and_logs_out() -> anyhow::Result<()> {
         AuthCredentialsStoreMode::File,
         AuthKeyringBackendKind::default(),
     )?;
-    let auth_manager = AuthManager::new(
+    let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
         /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,

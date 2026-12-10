@@ -573,6 +573,9 @@ pub(crate) fn map_requirements_to_api(
                 codex_config::types::AuthCredentialsStoreMode::Ephemeral => {
                     CliAuthCredentialsStoreMode::Ephemeral
                 }
+                codex_config::types::AuthCredentialsStoreMode::SecretSpec => {
+                    CliAuthCredentialsStoreMode::SecretSpec
+                }
             },
         ),
         chatgpt_base_url: requirements.chatgpt_base_url,

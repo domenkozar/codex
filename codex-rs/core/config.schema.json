@@ -408,6 +408,13 @@
             "ephemeral"
           ],
           "type": "string"
+        },
+        {
+          "description": "Persist credentials with the SecretSpec provider configured in CODEX_HOME.",
+          "enum": [
+            "secretspec"
+          ],
+          "type": "string"
         }
       ]
     },
@@ -4230,6 +4237,13 @@
           "description": "Skip local MCP OAuth credential storage and login. Use credentials supplied by the host.",
           "enum": [
             "disabled"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Persist credentials with the SecretSpec provider configured in CODEX_HOME.",
+          "enum": [
+            "secretspec"
           ],
           "type": "string"
         }
@@ -8347,7 +8361,7 @@
         }
       ],
       "default": null,
-      "description": "Preferred backend for storing CLI auth credentials. file (default): Use a file in the Codex home directory. keyring: Use an OS-specific keyring service. auto: Use the keyring if available, otherwise use a file."
+      "description": "Preferred backend for storing CLI auth credentials. file (default): Use a file in the Codex home directory. keyring: Use an OS-specific keyring service. auto: Use the keyring if available, otherwise use a file. secretspec: Use the SecretSpec provider configured in CODEX_HOME."
     },
     "cloud": {
       "allOf": [
@@ -9373,7 +9387,7 @@
         }
       ],
       "default": null,
-      "description": "Local MCP OAuth credential storage policy. keyring: Use an OS-specific keyring service. https://github.com/openai/codex/blob/main/codex-rs/rmcp-client/src/oauth.rs#L2 file: Use a file in the Codex home directory. auto (default): Use the OS-specific keyring service if available, otherwise use a file. disabled: Skip local credential reads, writes, deletes, and OAuth login."
+      "description": "Local MCP OAuth credential storage policy. keyring: Use an OS-specific keyring service. https://github.com/openai/codex/blob/main/codex-rs/rmcp-client/src/oauth.rs#L2 file: Use a file in the Codex home directory. auto (default): Use the OS-specific keyring service if available, otherwise use a file. disabled: Skip local credential reads, writes, deletes, and OAuth login. secretspec: Use the SecretSpec provider configured in CODEX_HOME."
     },
     "mcp_optional_startup_grace_ms": {
       "description": "Milliseconds to wait for optional MCP servers while building the initial tool catalog.\n\nDefaults to 1000. Set to 0 to disable the shared grace and wait for each server's configured `startup_timeout_sec` instead.",

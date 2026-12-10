@@ -182,7 +182,7 @@ async fn refresh_subject_reread_is_cancellable_and_releases_guard_on_failure() -
     let (_server, issuer) = discovery().await;
     let store = ResolvedOAuthCredentialStore::keyring(AuthKeyringBackendKind::Direct);
     let stored = credentials(&issuer, "user", /*expires_at*/ 0);
-    let snapshot = StoredOAuthCredentialSnapshot::new(stored.clone(), store);
+    let snapshot = StoredOAuthCredentialSnapshot::new(stored.clone(), store.clone());
     for outcome in [
         ReadOutcome::Stored,
         ReadOutcome::BackendError,
@@ -254,7 +254,7 @@ async fn refresh_subject_rereads_pinned_credentials_after_id_token_expiry() -> R
     let (_server, issuer) = discovery().await;
     let store = ResolvedOAuthCredentialStore::keyring(AuthKeyringBackendKind::Direct);
     let stored = credentials(&issuer, "user", /*expires_at*/ 0);
-    let snapshot = StoredOAuthCredentialSnapshot::new(stored.clone(), store);
+    let snapshot = StoredOAuthCredentialSnapshot::new(stored.clone(), store.clone());
     let keyring = MockKeyringStore::default();
     store.save(&keyring, &stored.server_name, &stored)?;
 
@@ -285,7 +285,7 @@ async fn id_token_subject_requires_a_current_bound_assertion() -> Result<()> {
         stored.issuer = Some(issuer.clone());
         stored.token_response.0.set_refresh_token(None);
         store.save(&keyring, &stored.server_name, &stored)?;
-        let snapshot = StoredOAuthCredentialSnapshot::new(stored.clone(), store);
+        let snapshot = StoredOAuthCredentialSnapshot::new(stored.clone(), store.clone());
         let identity = resolve_ema_idp_identity_in(request(&issuer, &snapshot), &keyring).await;
         let valid = asserted_issuer == issuer && expires_at > now;
         assert_eq!(
@@ -335,7 +335,7 @@ async fn refresh_subject_rejects_removed_replaced_or_missing_credentials() -> Re
             if change == "file" {
                 ResolvedOAuthCredentialStore::file()
             } else {
-                store
+                store.clone()
             },
         );
         let mut latest = original.clone();

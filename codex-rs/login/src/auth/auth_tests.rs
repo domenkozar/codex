@@ -1366,6 +1366,53 @@ fn logout_removes_auth_file() -> Result<(), std::io::Error> {
 
 #[tokio::test]
 #[serial(codex_auth_env)]
+async fn cancelled_logout_still_removes_stored_and_cached_credentials() -> anyhow::Result<()> {
+    let _access_token_guard = remove_access_token_env_var();
+    let home = tempdir()?;
+    let api_key = "synthetic-logout-key";
+    login_with_api_key(
+        home.path(),
+        api_key,
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::default(),
+    )?;
+    let manager = AuthManager::from_auth_for_testing_with_home(
+        CodexAuth::from_api_key(api_key),
+        home.path().to_path_buf(),
+    );
+    let mut changes = manager.auth_change_receiver();
+
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(home.path().join("auth.lock"))?;
+    lock.lock()?;
+    let (release, locked) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let result = locked.recv_timeout(Duration::from_secs(/*secs*/ 5));
+        drop(lock);
+        result
+    });
+
+    // Drop the caller while deletion is pending on the storage lock.
+    {
+        let mut logout = std::pin::pin!(manager.logout());
+        std::future::poll_fn(|cx| {
+            assert!(logout.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    release.send(())?;
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 5), changes.changed()).await??;
+    holder.join().expect("lock holder should finish")?;
+    assert!(!get_auth_file(home.path()).exists());
+    assert!(manager.auth_cached().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
 async fn unauthorized_recovery_reports_mode_and_step_names() {
     let dir = tempdir().unwrap();
     let manager = AuthManager::shared(

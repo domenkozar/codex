@@ -29,11 +29,17 @@ pub(super) fn telemetry(
         AuthCredentialsStoreMode::Auto => StoreMode::Auto,
         AuthCredentialsStoreMode::Keyring => StoreMode::Keyring,
         AuthCredentialsStoreMode::Ephemeral => StoreMode::Ephemeral,
+        AuthCredentialsStoreMode::SecretSpec => StoreMode::SecretSpec,
+    };
+    let selected_store = if mode == StoreMode::SecretSpec {
+        Store::SecretSpec
+    } else {
+        keyring_store(kind)
     };
     StorageTelemetry::new(
         CredentialKind::Codex,
         mode,
-        keyring_store(kind),
+        selected_store,
         operation,
         AuthStorageOriginator::current(),
     )
@@ -63,6 +69,7 @@ impl ObservedStorage {
         match self.mode {
             AuthCredentialsStoreMode::File => Store::File,
             AuthCredentialsStoreMode::Ephemeral => Store::Ephemeral,
+            AuthCredentialsStoreMode::SecretSpec => Store::SecretSpec,
             AuthCredentialsStoreMode::Keyring | AuthCredentialsStoreMode::Auto => {
                 keyring_store(self.kind)
             }
@@ -79,8 +86,10 @@ impl AuthStorageBackend for ObservedStorage {
         let mut telemetry = telemetry(self.mode, self.kind, Operation::Load);
         let result = self.inner.load();
         telemetry.record_load_attempt(self.store(), &result);
-        if self.mode == AuthCredentialsStoreMode::Keyring
-            && let Err(error) = &result
+        if matches!(
+            self.mode,
+            AuthCredentialsStoreMode::Keyring | AuthCredentialsStoreMode::SecretSpec
+        ) && let Err(error) = &result
         {
             telemetry.record_secure_error(error);
         }
@@ -91,8 +100,10 @@ impl AuthStorageBackend for ObservedStorage {
         let mut telemetry = telemetry(self.mode, self.kind, Operation::Save);
         let result = self.inner.save(auth);
         telemetry.record_save_attempt(self.store(), &result);
-        if self.mode == AuthCredentialsStoreMode::Keyring
-            && let Err(error) = &result
+        if matches!(
+            self.mode,
+            AuthCredentialsStoreMode::Keyring | AuthCredentialsStoreMode::SecretSpec
+        ) && let Err(error) = &result
         {
             telemetry.record_secure_error(error);
         }
@@ -101,7 +112,9 @@ impl AuthStorageBackend for ObservedStorage {
 
     fn delete(&self) -> std::io::Result<bool> {
         let store = match self.mode {
-            AuthCredentialsStoreMode::File | AuthCredentialsStoreMode::Ephemeral => self.store(),
+            AuthCredentialsStoreMode::File
+            | AuthCredentialsStoreMode::Ephemeral
+            | AuthCredentialsStoreMode::SecretSpec => self.store(),
             AuthCredentialsStoreMode::Auto | AuthCredentialsStoreMode::Keyring => Store::Multiple,
         };
         let mut telemetry = telemetry(self.mode, self.kind, Operation::Delete);

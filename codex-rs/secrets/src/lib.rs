@@ -15,11 +15,13 @@ use sha2::Sha256;
 
 mod local;
 mod sanitizer;
+mod secretspec;
 
 pub use local::LocalSecretsBackend;
 pub use local::LocalSecretsNamespace;
 pub use local::LocalSecretsSnapshot;
 pub use sanitizer::redact_secrets;
+pub use secretspec::SecretSpecStore;
 
 const KEYRING_SERVICE: &str = "codex";
 

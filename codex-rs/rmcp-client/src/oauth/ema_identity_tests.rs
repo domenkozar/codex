@@ -74,7 +74,7 @@ async fn invalidation_rereads_under_exclusive_lock_and_preserves_newer_grants() 
             &writer,
         )?;
         let snapshot = EmaCredentialSnapshot {
-            snapshot: StoredOAuthCredentialSnapshot::new(tokens.clone(), store),
+            snapshot: StoredOAuthCredentialSnapshot::new(tokens.clone(), store.clone()),
             version: versions.replace()?,
         };
         store.save(&keyring, &tokens.server_name, &tokens)?;
@@ -149,7 +149,7 @@ async fn cached_credentials_require_the_current_version_after_waiting_for_a_writ
         let keyring = MockKeyringStore::default();
         let store = ResolvedOAuthCredentialStore::keyring(AuthKeyringBackendKind::Direct);
         store.save(&keyring, &tokens.server_name, &tokens)?;
-        let snapshot = StoredOAuthCredentialSnapshot::new(tokens.clone(), store)
+        let snapshot = StoredOAuthCredentialSnapshot::new(tokens.clone(), store.clone())
             .pin_ema_credentials_in(&keyring)
             .await?;
         let version_path = std::fs::read_dir(home.path().join("mcp-oauth-locks"))?
@@ -199,7 +199,7 @@ async fn pinning_does_not_bind_a_stale_record_to_a_new_credential_version() -> R
     let keyring = MockKeyringStore::default();
     let store = ResolvedOAuthCredentialStore::keyring(AuthKeyringBackendKind::Direct);
     store.save(&keyring, &tokens.server_name, &tokens)?;
-    let snapshot = StoredOAuthCredentialSnapshot::new(tokens.clone(), store);
+    let snapshot = StoredOAuthCredentialSnapshot::new(tokens.clone(), store.clone());
     let writer =
         RefreshCredentialLock::acquire_for_server(&tokens.server_name, &tokens.url).await?;
     let mut pinning = Box::pin(snapshot.pin_ema_credentials_in(&keyring));
@@ -289,7 +289,7 @@ async fn enterprise_credential_errors_and_keyring_traces_hide_account_key() -> R
     let key = compute_store_key(&tokens.server_name, &tokens.url)?;
     let store = ResolvedOAuthCredentialStore::keyring(AuthKeyringBackendKind::Direct);
     let keyring = TracingKeyringStore::default();
-    let snapshot = StoredOAuthCredentialSnapshot::new(tokens.clone(), store);
+    let snapshot = StoredOAuthCredentialSnapshot::new(tokens.clone(), store.clone());
     tracing::trace!("enterprise keyring privacy test capture enabled");
     assert!(logs_contain(
         "enterprise keyring privacy test capture enabled"

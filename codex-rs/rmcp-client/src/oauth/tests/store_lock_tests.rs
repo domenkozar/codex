@@ -833,8 +833,9 @@ async fn secrets_reads_release_the_file_lock_before_keyring_access() -> Result<(
     ] {
         let (gated, entered, release) = GatedKeyringStore::new(keyring.clone());
         let expected = tokens.clone();
+        let store = store.clone();
         let reader = tokio::task::spawn_blocking(move || {
-            load(store, &gated, &expected.server_name, &expected.url)
+            load(&store, &gated, &expected.server_name, &expected.url)
         });
         tokio::time::timeout(STORE_LOCK_CONTENTION_EVENT_TIMEOUT, entered).await??;
         let _writer = OAuthStoreLock::acquire_in_with_mode(
@@ -865,7 +866,8 @@ async fn updating_an_existing_secret_requires_one_keyring_lookup() -> Result<()>
     release.send(ReadOutcome::Stored)?;
     release.send(ReadOutcome::BackendError)?;
     let write = updated.clone();
-    tokio::task::spawn_blocking(move || store.save(&gated, &write.server_name, &write)).await??;
+    let writer = store.clone();
+    tokio::task::spawn_blocking(move || writer.save(&gated, &write.server_name, &write)).await??;
     let stored = store
         .load(&keyring, &updated.server_name, &updated.url)?
         .expect("updated credential was persisted");

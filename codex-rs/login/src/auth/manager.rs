@@ -96,6 +96,7 @@ use codex_http_client::CHATGPT_ACCOUNT_ID_HEADER;
 use codex_http_client::HttpClient;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
+use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_protocol::account::PlanType as AccountPlanType;
 use codex_protocol::auth::PlanType as InternalPlanType;
 use codex_protocol::auth::RefreshTokenFailedError;
@@ -1110,17 +1111,19 @@ pub async fn logout_with_revoke(
     keyring_backend_kind: AuthKeyringBackendKind,
     auth_route_config: &AuthRouteConfig,
 ) -> std::io::Result<bool> {
-    let auth_dot_json = match load_auth_dot_json(
-        codex_home,
-        auth_credentials_store_mode,
-        keyring_backend_kind,
-    ) {
-        Ok(auth_dot_json) => auth_dot_json,
-        Err(err) => {
-            tracing::warn!("failed to load stored auth during logout: {err}");
-            None
-        }
-    };
+    let home = codex_home.to_path_buf();
+    let auth_dot_json =
+        match run_blocking_auth_storage("credential storage read failed", move || {
+            load_auth_dot_json(&home, auth_credentials_store_mode, keyring_backend_kind)
+        })
+        .await
+        {
+            Ok(auth_dot_json) => auth_dot_json,
+            Err(err) => {
+                tracing::warn!("failed to load stored auth during logout: {err}");
+                None
+            }
+        };
     if let Err(err) = revoke_auth_tokens(auth_dot_json.as_ref(), auth_route_config).await {
         tracing::warn!("failed to revoke auth tokens during logout: {err}");
     }
@@ -1129,6 +1132,7 @@ pub async fn logout_with_revoke(
         auth_credentials_store_mode,
         keyring_backend_kind,
     )
+    .await
 }
 
 /// Store API-key credentials through the selected storage backend.
@@ -1536,7 +1540,8 @@ async fn enforce_login_restrictions_with_agent_identity_authapi_base_url(
                 message,
                 config.auth_credentials_store_mode,
                 config.keyring_backend_kind,
-            );
+            )
+            .await;
         }
     }
 
@@ -1561,7 +1566,8 @@ async fn enforce_login_restrictions_with_agent_identity_authapi_base_url(
                             ),
                             config.auth_credentials_store_mode,
                             config.keyring_backend_kind,
-                        );
+                        )
+                        .await;
                     }
                 };
                 token_data.id_token.chatgpt_account_id
@@ -1589,14 +1595,15 @@ async fn enforce_login_restrictions_with_agent_identity_authapi_base_url(
                 message,
                 config.auth_credentials_store_mode,
                 config.keyring_backend_kind,
-            );
+            )
+            .await;
         }
     }
 
     Ok(())
 }
 
-fn logout_with_message(
+async fn logout_with_message(
     codex_home: &Path,
     message: String,
     auth_credentials_store_mode: AuthCredentialsStoreMode,
@@ -1608,7 +1615,8 @@ fn logout_with_message(
         codex_home,
         auth_credentials_store_mode,
         keyring_backend_kind,
-    );
+    )
+    .await;
     let error_message = match removal_result {
         Ok(_) => message,
         Err(err) => format!("{message}. Failed to remove stored credentials: {err}"),
@@ -1616,29 +1624,25 @@ fn logout_with_message(
     Err(std::io::Error::other(error_message))
 }
 
-fn logout_all_stores(
+async fn logout_all_stores(
     codex_home: &Path,
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> std::io::Result<bool> {
-    if auth_credentials_store_mode == AuthCredentialsStoreMode::Ephemeral {
-        return logout(
-            codex_home,
+    let home = codex_home.to_path_buf();
+    run_blocking_auth_storage("credential storage deletion task failed", move || {
+        let removed_ephemeral = logout(
+            &home,
             AuthCredentialsStoreMode::Ephemeral,
             AuthKeyringBackendKind::default(),
-        );
-    }
-    let removed_ephemeral = logout(
-        codex_home,
-        AuthCredentialsStoreMode::Ephemeral,
-        AuthKeyringBackendKind::default(),
-    )?;
-    let removed_managed = logout(
-        codex_home,
-        auth_credentials_store_mode,
-        keyring_backend_kind,
-    )?;
-    Ok(removed_ephemeral || removed_managed)
+        )?;
+        if auth_credentials_store_mode == AuthCredentialsStoreMode::Ephemeral {
+            return Ok(removed_ephemeral);
+        }
+        let removed_managed = logout(&home, auth_credentials_store_mode, keyring_backend_kind)?;
+        Ok(removed_ephemeral || removed_managed)
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1778,10 +1782,17 @@ async fn load_auth(
 async fn load_stored_auth(
     storage: Arc<dyn AuthStorageBackend>,
 ) -> std::io::Result<Option<AuthDotJson>> {
-    let originator = codex_otel::auth_storage::AuthStorageOriginator::current();
-    tokio::task::spawn_blocking(move || originator.sync_scope(|| storage.load()))
+    run_blocking_auth_storage("credential storage read failed", move || storage.load()).await
+}
+
+async fn run_blocking_auth_storage<T: Send + 'static>(
+    task_failure_message: &'static str,
+    operation: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let originator = AuthStorageOriginator::current();
+    tokio::task::spawn_blocking(move || originator.sync_scope(operation))
         .await
-        .map_err(|_| std::io::Error::other("credential storage read failed"))?
+        .map_err(|_| std::io::Error::other(task_failure_message))?
 }
 
 // Ordinary auth tolerates legacy metadata loss; EMA grant checks remain strict.
@@ -3703,21 +3714,28 @@ impl AuthManager {
     /// ephemeral store. Returns `Ok(true)` if credentials were removed, `Ok(false)`
     /// if none were present. On success, reloads the in-memory auth cache so
     /// callers immediately observe the unauthenticated state.
-    pub async fn logout(&self) -> std::io::Result<bool> {
+    pub async fn logout(self: &Arc<Self>) -> std::io::Result<bool> {
         self.ensure_logout_allowed()?;
-        let removed = logout_all_stores(
-            &self.codex_home,
-            self.auth_credentials_store_mode,
-            self.keyring_backend_kind,
-        )?;
-        // Always reload to clear cached auth, even if no stored credentials were present.
-        self.invalidate_pending_auth_reads();
-        self.clear_external_auth();
-        self.reload().await;
-        Ok(removed)
+        let manager = Arc::clone(self);
+        // The storage worker can finish after caller cancellation. Keep cache invalidation
+        // and reload in the same owned task as the deletion.
+        tokio::spawn(AuthStorageOriginator::current().scope(async move {
+            let removed = logout_all_stores(
+                &manager.codex_home,
+                manager.auth_credentials_store_mode,
+                manager.keyring_backend_kind,
+            )
+            .await?;
+            manager.invalidate_pending_auth_reads();
+            manager.clear_external_auth();
+            manager.reload().await;
+            Ok(removed)
+        }))
+        .await
+        .map_err(|_| std::io::Error::other("credential logout task failed"))?
     }
 
-    pub async fn logout_with_revoke(&self) -> std::io::Result<bool> {
+    pub async fn logout_with_revoke(self: &Arc<Self>) -> std::io::Result<bool> {
         self.ensure_logout_allowed()?;
         let auth_dot_json = self
             .auth_cached()
@@ -3726,16 +3744,7 @@ impl AuthManager {
         {
             tracing::warn!("failed to revoke auth tokens during logout: {err}");
         }
-        let result = logout_all_stores(
-            &self.codex_home,
-            self.auth_credentials_store_mode,
-            self.keyring_backend_kind,
-        )?;
-        // Always reload to clear cached auth, even if no stored credentials were present.
-        self.invalidate_pending_auth_reads();
-        self.clear_external_auth();
-        self.reload().await;
-        Ok(result)
+        self.logout().await
     }
 
     fn ensure_logout_allowed(&self) -> std::io::Result<()> {

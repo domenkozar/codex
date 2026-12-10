@@ -5171,11 +5171,14 @@ dependencies = [
  "rand 0.9.3",
  "regex",
  "schemars 0.8.22",
+ "secretspec-ipc",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "toml 0.9.11+spec-1.1.0",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -14696,6 +14699,18 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "zbus",
+]
+
+[[package]]
+name = "secretspec-ipc"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ceabacad6f59d1de94e607684a786b7ed3093b5f63a7dcd013540e196ecf1721"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "zeroize",
 ]
 
 [[package]]

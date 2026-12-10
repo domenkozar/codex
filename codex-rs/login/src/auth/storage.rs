@@ -44,6 +44,7 @@ use codex_protocol::auth::AuthMode;
 use codex_secrets::LocalSecretsNamespace;
 use codex_secrets::SecretName;
 use codex_secrets::SecretScope;
+use codex_secrets::SecretSpecStore;
 use codex_secrets::SecretsBackendKind;
 use codex_secrets::SecretsManager;
 use once_cell::sync::Lazy;
@@ -706,6 +707,38 @@ pub(super) fn create_auth_storage(
     create_auth_storage_with_store(codex_home, mode, keyring_store, keyring_backend_kind)
 }
 
+#[derive(Debug)]
+struct SecretSpecAuthStorage {
+    codex_home: PathBuf,
+    store: std::io::Result<SecretSpecStore>,
+}
+
+impl SecretSpecAuthStorage {
+    fn store(&self) -> std::io::Result<&SecretSpecStore> {
+        self.store
+            .as_ref()
+            .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
+    }
+}
+
+impl AuthStorageBackend for SecretSpecAuthStorage {
+    fn persistent_home(&self) -> Option<&Path> {
+        Some(&self.codex_home)
+    }
+
+    fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
+        self.store()?.load(&CODEX_AUTH_SECRET_NAME)
+    }
+
+    fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
+        self.store()?.save(&CODEX_AUTH_SECRET_NAME, auth)
+    }
+
+    fn delete(&self) -> std::io::Result<bool> {
+        self.store()?.delete(&CODEX_AUTH_SECRET_NAME)
+    }
+}
+
 fn create_auth_storage_with_store(
     codex_home: PathBuf,
     mode: AuthCredentialsStoreMode,
@@ -724,6 +757,10 @@ fn create_auth_storage_with_store(
             keyring_backend_kind,
         )),
         AuthCredentialsStoreMode::Ephemeral => Arc::new(EphemeralAuthStorage::new(codex_home)),
+        AuthCredentialsStoreMode::SecretSpec => Arc::new(SecretSpecAuthStorage {
+            store: SecretSpecStore::open(&codex_home),
+            codex_home,
+        }),
     };
     storage_commit::wrap(
         storage_telemetry::observe(storage, mode, keyring_backend_kind),

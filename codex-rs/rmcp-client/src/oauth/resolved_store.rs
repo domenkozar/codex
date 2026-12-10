@@ -10,6 +10,8 @@ use codex_keyring_store::KeyringStore;
 use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_otel::auth_storage::Operation;
 use codex_otel::auth_storage::Store;
+use codex_secrets::SecretSpecStore;
+use codex_utils_home_dir::find_codex_home;
 use rmcp::transport::auth::AuthError;
 
 use super::EnabledStoreMode;
@@ -20,6 +22,7 @@ use super::OAuthStoreLock;
 use super::OAuthStoreLockFailure;
 use super::OAuthStoreWriteOperation;
 use super::StoredOAuthTokens;
+use super::compute_secret_name;
 use super::compute_store_key;
 use super::delete_oauth_tokens_from_direct_keyring;
 use super::delete_oauth_tokens_from_file;
@@ -31,6 +34,7 @@ use super::load_oauth_tokens_from_secrets_keyring;
 use super::normalized_file_oauth_credentials;
 use super::normalized_oauth_credentials;
 use super::read_fallback_file_unlocked;
+use super::refresh_expires_in_from_timestamp;
 use super::save_oauth_tokens_to_direct_keyring;
 use super::save_oauth_tokens_to_file;
 use super::save_oauth_tokens_to_secrets_keyring_with_lock_held;
@@ -43,7 +47,7 @@ use super::write_fallback_file;
 /// client that loaded credentials from one store must reread, refresh, persist, and remove only
 /// through that store. A mid-lifecycle backend failure is unexpected and must return an error
 /// rather than falling back to another possibly stale refresh token.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResolvedOAuthCredentialStore {
     pub(super) backend: Backend,
     pub(super) mode: EnabledStoreMode,
@@ -51,10 +55,11 @@ pub(crate) struct ResolvedOAuthCredentialStore {
     pub(super) originator: AuthStorageOriginator,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Backend {
     File,
     Keyring(AuthKeyringBackendKind),
+    SecretSpec(SecretSpecStore),
 }
 
 // Telemetry metadata must not change credential identity or trigger a reconnect.
@@ -84,6 +89,15 @@ impl ResolvedOAuthCredentialStore {
         }
     }
 
+    pub(super) fn secretspec(kind: AuthKeyringBackendKind) -> Result<Self> {
+        Ok(Self {
+            backend: Backend::SecretSpec(SecretSpecStore::open(&find_codex_home()?)?),
+            mode: EnabledStoreMode::SecretSpec,
+            kind,
+            originator: AuthStorageOriginator::current(),
+        })
+    }
+
     fn with_policy(mut self, mode: EnabledStoreMode, kind: AuthKeyringBackendKind) -> Self {
         self.mode = mode;
         self.kind = kind;
@@ -95,18 +109,18 @@ impl ResolvedOAuthCredentialStore {
     /// Unlike `resolve_oauth_tokens_from_store_policy`, this never evaluates configured
     /// `Auto` fallback policy.
     pub(crate) fn load<K: KeyringStore + Clone + 'static>(
-        self,
+        &self,
         keyring_store: &K,
         server_name: &str,
         url: &str,
     ) -> Result<Option<StoredOAuthTokens>> {
         let mut observation = telemetry::resolved(self, Operation::Load);
-        let result = self.originator.sync_scope(|| match self.backend {
+        let result = self.originator.sync_scope(|| match &self.backend {
             Backend::File => load_oauth_tokens_from_file(server_name, url)
                 .context("failed to reread OAuth tokens from resolved file storage"),
             Backend::Keyring(keyring_backend_kind) => load_oauth_tokens_from_keyring(
                 keyring_store,
-                keyring_backend_kind,
+                *keyring_backend_kind,
                 server_name,
                 url,
             )
@@ -114,9 +128,13 @@ impl ResolvedOAuthCredentialStore {
             .context(
                 "failed to reread OAuth tokens from resolved keyring storage; refusing file fallback",
             ),
+            Backend::SecretSpec(store) => validate_secretspec_tokens(
+                store.load(&compute_secret_name(server_name, url)?)?,
+                url,
+            ),
         });
         observation.record_load_attempt(telemetry::store(self), &result);
-        if matches!(self.backend, Backend::Keyring(_))
+        if matches!(self.backend, Backend::Keyring(_) | Backend::SecretSpec(_))
             && let Err(error) = &result
         {
             telemetry::record_secure_error(&mut observation, error.as_ref());
@@ -126,12 +144,12 @@ impl ResolvedOAuthCredentialStore {
 
     /// Reads the selected authority without waiting for its aggregate-store lock.
     pub(crate) fn try_load<K: KeyringStore + Clone + 'static>(
-        self,
+        &self,
         keyring_store: &K,
         server_name: &str,
         url: &str,
     ) -> Result<Option<StoredOAuthTokens>> {
-        match self.backend {
+        match &self.backend {
             Backend::File => {
                 let _store_lock = OAuthStoreLock::try_acquire_for_read(OAuthStore::File)?;
                 load_oauth_tokens_from_file_with_lock_held(server_name, url)
@@ -153,28 +171,35 @@ impl ResolvedOAuthCredentialStore {
                 )
                 .map_err(anyhow::Error::from)
             }
+            Backend::SecretSpec(store) => validate_secretspec_tokens(
+                store.try_load(&compute_secret_name(server_name, url)?)?,
+                url,
+            ),
         }
     }
 
     /// Saves credentials only to this already-resolved authority.
     pub(crate) fn save<K: KeyringStore + Clone + 'static>(
-        self,
+        &self,
         keyring_store: &K,
         server_name: &str,
         tokens: &StoredOAuthTokens,
     ) -> Result<()> {
         let mut observation = telemetry::resolved(self, Operation::Save);
-        let result = self.originator.sync_scope(|| match self.backend {
+        let result = self.originator.sync_scope(|| match &self.backend {
             Backend::File => save_oauth_tokens_to_file(tokens),
             Backend::Keyring(keyring_backend_kind) => save_oauth_tokens_with_keyring(
                 keyring_store,
-                keyring_backend_kind,
+                *keyring_backend_kind,
                 server_name,
                 tokens,
             ),
+            Backend::SecretSpec(store) => store
+                .save(&compute_secret_name(server_name, &tokens.url)?, tokens)
+                .map_err(anyhow::Error::from),
         });
         observation.record_save_attempt(telemetry::store(self), &result);
-        if matches!(self.backend, Backend::Keyring(_))
+        if matches!(self.backend, Backend::Keyring(_) | Backend::SecretSpec(_))
             && let Err(error) = &result
         {
             telemetry::record_secure_error(&mut observation, error.as_ref());
@@ -187,14 +212,14 @@ impl ResolvedOAuthCredentialStore {
     /// File replaces the matched row only if it still holds the expected credentials. Login
     /// writes continue to use the ordinary save path.
     pub(crate) fn save_with_refresh_telemetry<K: KeyringStore + Clone + 'static>(
-        self,
+        &self,
         keyring_store: &K,
         server_name: &str,
         expected: Option<&StoredOAuthTokens>,
         tokens: &StoredOAuthTokens,
     ) -> Result<()> {
         let mut observation = telemetry::resolved(self, Operation::RefreshPersist);
-        let result = match self.backend {
+        let result = match &self.backend {
             Backend::File => {
                 let mut save = telemetry::resolved(self, Operation::Save);
                 let result = self.originator.sync_scope(|| {
@@ -229,9 +254,21 @@ impl ResolvedOAuthCredentialStore {
                 result
             }
             Backend::Keyring(_) => self.save(keyring_store, server_name, tokens),
+            Backend::SecretSpec(_) => (|| {
+                // The caller holds the per-credential refresh lock across this
+                // comparison and the write, including against login and logout.
+                let current = self.load(keyring_store, server_name, &tokens.url)?;
+                if current.is_none()
+                    || normalized_oauth_credentials(current.as_ref())
+                        != normalized_oauth_credentials(expected)
+                {
+                    return Err(AuthError::AuthorizationRequired.into());
+                }
+                self.save(keyring_store, server_name, tokens)
+            })(),
         };
         observation.record_save_attempt(telemetry::store(self), &result);
-        if matches!(self.backend, Backend::Keyring(_))
+        if matches!(self.backend, Backend::Keyring(_) | Backend::SecretSpec(_))
             && let Err(error) = &result
         {
             telemetry::record_secure_error(&mut observation, error.as_ref());
@@ -245,7 +282,7 @@ impl ResolvedOAuthCredentialStore {
     /// including against legacy writers that do not take the caller's refresh guard. Direct
     /// keyring callers must hold that guard and use a home-scoped enterprise credential.
     pub(crate) fn retire_refresh_token_if_matches<K: KeyringStore + Clone + 'static>(
-        self,
+        &self,
         keyring_store: &K,
         server_name: &str,
         url: &str,
@@ -255,7 +292,7 @@ impl ResolvedOAuthCredentialStore {
         let mut store_lock = None;
         let mut file_key = None;
         let current = self.originator.sync_scope(|| -> Result<_> {
-            match self.backend {
+            match &self.backend {
                 Backend::File => {
                     store_lock = Some(OAuthStoreLock::acquire_for_write(
                         OAuthStore::File,
@@ -285,10 +322,14 @@ impl ResolvedOAuthCredentialStore {
                     url,
                 )
                 .map_err(anyhow::Error::from),
+                Backend::SecretSpec(store) => validate_secretspec_tokens(
+                    store.load(&compute_secret_name(server_name, url)?)?,
+                    url,
+                ),
             }
         });
         observation.record_load_attempt(telemetry::store(self), &current);
-        if matches!(self.backend, Backend::Keyring(_))
+        if matches!(self.backend, Backend::Keyring(_) | Backend::SecretSpec(_))
             && let Err(error) = &current
         {
             telemetry::record_secure_error(&mut observation, error.as_ref());
@@ -303,7 +344,7 @@ impl ResolvedOAuthCredentialStore {
         let mut retired = expected.clone();
         retired.token_response.0.set_refresh_token(None);
         let mut observation = telemetry::resolved(self, Operation::Save);
-        let result = match self.backend {
+        let result = match &self.backend {
             Backend::File => {
                 let mut store = read_fallback_file_unlocked()?.context("OAuth file disappeared")?;
                 // Reuse the key we compared: another binary may compute a different key.
@@ -327,9 +368,12 @@ impl ResolvedOAuthCredentialStore {
             Backend::Keyring(AuthKeyringBackendKind::Direct) => {
                 save_oauth_tokens_to_direct_keyring(keyring_store, server_name, &retired)
             }
+            Backend::SecretSpec(store) => store
+                .save(&compute_secret_name(server_name, url)?, &retired)
+                .map_err(anyhow::Error::from),
         };
         observation.record_save_attempt(telemetry::store(self), &result);
-        if matches!(self.backend, Backend::Keyring(_))
+        if matches!(self.backend, Backend::Keyring(_) | Backend::SecretSpec(_))
             && let Err(error) = &result
         {
             telemetry::record_secure_error(&mut observation, error.as_ref());
@@ -339,13 +383,13 @@ impl ResolvedOAuthCredentialStore {
 
     /// Deletes credentials only from this already-resolved authority.
     pub(crate) fn delete<K: KeyringStore + Clone + 'static>(
-        self,
+        &self,
         keyring_store: &K,
         server_name: &str,
         url: &str,
     ) -> Result<bool> {
         let mut observation = telemetry::resolved(self, Operation::Delete);
-        let result = self.originator.sync_scope(|| match self.backend {
+        let result = self.originator.sync_scope(|| match &self.backend {
             Backend::File => compute_store_key(server_name, url)
                 .and_then(|key| delete_oauth_tokens_from_file(server_name, url, &key)),
             Backend::Keyring(AuthKeyringBackendKind::Direct) => {
@@ -354,14 +398,33 @@ impl ResolvedOAuthCredentialStore {
             Backend::Keyring(AuthKeyringBackendKind::Secrets) => {
                 delete_oauth_tokens_from_secrets_keyring(keyring_store, server_name, url)
             }
+            Backend::SecretSpec(store) => store
+                .delete(&compute_secret_name(server_name, url)?)
+                .map_err(anyhow::Error::from),
         });
         observation.record_delete_attempt(telemetry::store(self), &result);
-        if matches!(self.backend, Backend::Keyring(_))
+        if matches!(self.backend, Backend::Keyring(_) | Backend::SecretSpec(_))
             && let Err(error) = &result
         {
             telemetry::record_secure_error(&mut observation, error.as_ref());
         }
         result
+    }
+}
+
+fn validate_secretspec_tokens(
+    tokens: Option<StoredOAuthTokens>,
+    url: &str,
+) -> Result<Option<StoredOAuthTokens>> {
+    if let Some(mut tokens) = tokens {
+        anyhow::ensure!(
+            tokens.url == url,
+            "SecretSpec returned an invalid MCP OAuth credential"
+        );
+        refresh_expires_in_from_timestamp(&mut tokens);
+        Ok(Some(tokens))
+    } else {
+        Ok(None)
     }
 }
 
@@ -465,6 +528,12 @@ pub(crate) fn resolve_oauth_tokens_from_store_policy<K: KeyringStore + Clone + '
                         .with_policy(store_mode, keyring_backend_kind),
                 }))
         }
+        EnabledStoreMode::SecretSpec => {
+            let store = ResolvedOAuthCredentialStore::secretspec(keyring_backend_kind)?;
+            let result = store.load(keyring_store, server_name, url);
+            observation.record_load_attempt(Store::SecretSpec, &result);
+            Ok(result?.map(|tokens| ResolvedOAuthTokens { tokens, store }))
+        }
     }
 }
 
@@ -481,8 +550,8 @@ pub(crate) fn try_resolve_oauth_tokens_from_store_policy<K: KeyringStore + Clone
     let mut observation = telemetry::policy(store_mode, keyring_backend_kind, Operation::Load);
     let mut load = |store: ResolvedOAuthCredentialStore| {
         let result = store.try_load(keyring_store, server_name, url);
-        observation.record_load_attempt(telemetry::store(store), &result);
-        if matches!(store.backend, Backend::Keyring(_))
+        observation.record_load_attempt(telemetry::store(&store), &result);
+        if matches!(store.backend, Backend::Keyring(_) | Backend::SecretSpec(_))
             && let Err(error) = &result
         {
             telemetry::record_secure_error(&mut observation, error.as_ref());
@@ -496,6 +565,9 @@ pub(crate) fn try_resolve_oauth_tokens_from_store_policy<K: KeyringStore + Clone
             load(ResolvedOAuthCredentialStore::file().with_policy(store_mode, keyring_backend_kind))
         }
         EnabledStoreMode::Keyring => load(keyring),
+        EnabledStoreMode::SecretSpec => load(ResolvedOAuthCredentialStore::secretspec(
+            keyring_backend_kind,
+        )?),
         EnabledStoreMode::Auto => match load(keyring) {
             Ok(Some(tokens)) => Ok(Some(tokens)),
             Ok(None) => load(

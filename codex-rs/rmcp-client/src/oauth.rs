@@ -113,11 +113,12 @@ pub fn ensure_oauth_storage_enabled(mode: OAuthCredentialsStoreMode) -> Result<(
 }
 
 /// Checked before resolving a backend or taking a credential lock.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EnabledStoreMode {
     Auto,
     File,
     Keyring,
+    SecretSpec,
 }
 
 impl EnabledStoreMode {
@@ -127,6 +128,7 @@ impl EnabledStoreMode {
             OAuthCredentialsStoreMode::Auto => Some(Self::Auto),
             OAuthCredentialsStoreMode::File => Some(Self::File),
             OAuthCredentialsStoreMode::Keyring => Some(Self::Keyring),
+            OAuthCredentialsStoreMode::SecretSpec => Some(Self::SecretSpec),
         }
     }
 
@@ -273,11 +275,13 @@ impl StoredOAuthCredentialSnapshot {
             .map(|snapshot| snapshot.map(|snapshot| snapshot.credentials));
         }
 
-        let mut observation = telemetry::resolved(self.store, Operation::Load);
+        let mut observation = telemetry::resolved(&self.store, Operation::Load);
         let result = self.store.try_load(&DefaultKeyringStore, server_name, url);
-        observation.record_load_attempt(telemetry::store(self.store), &result);
-        if matches!(self.store.backend, resolved_store::Backend::Keyring(_))
-            && let Err(error) = &result
+        observation.record_load_attempt(telemetry::store(&self.store), &result);
+        if matches!(
+            self.store.backend,
+            resolved_store::Backend::Keyring(_) | resolved_store::Backend::SecretSpec(_)
+        ) && let Err(error) = &result
         {
             telemetry::record_secure_error(&mut observation, error.as_ref());
         }
@@ -371,7 +375,9 @@ fn oauth_store_is_contended(error: &Error) -> bool {
         error.downcast_ref::<OAuthStoreLockFailure>(),
         Some(OAuthStoreLockFailure::Timeout { acquire_timeout, .. })
             if acquire_timeout.is_zero()
-    )
+    ) || error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 fn normalized_oauth_credentials(tokens: Option<&StoredOAuthTokens>) -> Option<StoredOAuthTokens> {
@@ -522,6 +528,24 @@ pub async fn save_oauth_tokens(
 ) -> Result<()> {
     let store_mode = EnabledStoreMode::require(store_mode)?;
     let lock = RefreshCredentialLock::acquire_for_server(server_name, &tokens.url).await?;
+    if store_mode == EnabledStoreMode::SecretSpec {
+        let server_name = server_name.to_owned();
+        let tokens = tokens.clone();
+        let originator = codex_otel::auth_storage::AuthStorageOriginator::current();
+        return tokio::task::spawn_blocking(move || {
+            originator.sync_scope(|| {
+                save_oauth_tokens_with_lock_held(
+                    &lock,
+                    &server_name,
+                    &tokens,
+                    store_mode,
+                    keyring_backend_kind,
+                )
+            })
+        })
+        .await
+        .context("SecretSpec MCP OAuth save task failed")?;
+    }
     save_oauth_tokens_with_lock_held(&lock, server_name, tokens, store_mode, keyring_backend_kind)
 }
 
@@ -562,6 +586,10 @@ pub(crate) fn save_oauth_tokens_with_lock_held(
             }
             result
         }
+        EnabledStoreMode::SecretSpec => ResolvedOAuthCredentialStore::secretspec(
+            keyring_backend_kind,
+        )?
+        .save(&keyring_store, server_name, tokens),
     }
 }
 
@@ -702,6 +730,24 @@ pub async fn delete_oauth_tokens(
         return Ok(false);
     };
     let lock = RefreshCredentialLock::acquire_for_server(server_name, url).await?;
+    if store_mode == EnabledStoreMode::SecretSpec {
+        let server_name = server_name.to_owned();
+        let url = url.to_owned();
+        let originator = codex_otel::auth_storage::AuthStorageOriginator::current();
+        return tokio::task::spawn_blocking(move || {
+            originator.sync_scope(|| {
+                delete_oauth_tokens_with_lock_held(
+                    &lock,
+                    &server_name,
+                    &url,
+                    store_mode,
+                    keyring_backend_kind,
+                )
+            })
+        })
+        .await
+        .context("SecretSpec MCP OAuth removal task failed")?;
+    }
     delete_oauth_tokens_with_lock_held(&lock, server_name, url, store_mode, keyring_backend_kind)
 }
 
@@ -715,6 +761,13 @@ pub(crate) fn delete_oauth_tokens_with_lock_held(
 ) -> Result<bool> {
     invalidate_enterprise_credential_version(server_name, url, lock)?;
     let keyring_store = DefaultKeyringStore;
+    if store_mode == EnabledStoreMode::SecretSpec {
+        return ResolvedOAuthCredentialStore::secretspec(keyring_backend_kind)?.delete(
+            &keyring_store,
+            server_name,
+            url,
+        );
+    }
     delete_oauth_tokens_from_keyring_and_file(
         &keyring_store,
         store_mode,
@@ -739,12 +792,10 @@ fn delete_oauth_tokens_from_keyring_and_file<K: KeyringStore + Clone + 'static>(
             Ok(removed) => removed,
             Err(error) => {
                 warn!("failed to delete OAuth tokens from keyring");
-                match store_mode {
-                    EnabledStoreMode::Auto | EnabledStoreMode::Keyring => {
-                        return Err(error).context("failed to delete OAuth tokens from keyring");
-                    }
-                    EnabledStoreMode::File => false,
+                if store_mode != EnabledStoreMode::File {
+                    return Err(error).context("failed to delete OAuth tokens from keyring");
                 }
+                false
             }
         };
 
@@ -824,7 +875,7 @@ struct OAuthPersistorInner {
 impl OAuthPersistorInner {
     fn refreshed_server_name(&self, previous: Option<&StoredOAuthTokens>) -> String {
         // File refreshes update the matched row in place, including its original server name.
-        match (self.credential_store.backend, previous) {
+        match (&self.credential_store.backend, previous) {
             (resolved_store::Backend::File, Some(previous)) => previous.server_name.clone(),
             _ => self.server_name.clone(),
         }
@@ -907,7 +958,9 @@ impl OAuthPersistor {
         let expected = self.stored_credentials().await;
         let expected = match self.inner.credential_store.backend {
             resolved_store::Backend::File => normalized_file_oauth_credentials(expected.as_ref()),
-            resolved_store::Backend::Keyring(_) => expected,
+            resolved_store::Backend::Keyring(_) | resolved_store::Backend::SecretSpec(_) => {
+                expected
+            }
         };
         if normalized_oauth_credentials(current.as_ref()) != expected {
             warn!(
@@ -1404,6 +1457,107 @@ mod tests {
     mod telemetry_tests;
 
     use super::test_support::TempCodexHome;
+
+    #[tokio::test]
+    async fn secretspec_mode_does_not_fall_back_to_existing_mcp_credentials() -> Result<()> {
+        let _home = TempCodexHome::new();
+        let tokens = sample_tokens();
+        save_oauth_tokens_to_file(&tokens)?;
+
+        assert!(
+            stored_oauth_credentials(
+                &tokens.server_name,
+                &tokens.url,
+                OAuthCredentialsStoreMode::SecretSpec,
+                AuthKeyringBackendKind::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            delete_oauth_tokens(
+                &tokens.server_name,
+                &tokens.url,
+                OAuthCredentialsStoreMode::SecretSpec,
+                AuthKeyringBackendKind::default(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(load_oauth_tokens_from_file(&tokens.server_name, &tokens.url)?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an installed SecretSpec resolver; set CODEX_TEST_SECRETSPEC to its absolute path"]
+    async fn secretspec_mcp_oauth_storage_preserves_refresh_and_logout() -> Result<()> {
+        let home = TempCodexHome::new();
+        let executable = std::env::var("CODEX_TEST_SECRETSPEC")?;
+        let fixture = home.path().join("synthetic.env");
+        fs::File::create(&fixture)?;
+        let provider = format!("dotenv://{}", fixture.display());
+        fs::write(
+            home.path().join("secretspec-credentials.toml"),
+            format!(
+                "executable = {}\nprovider = {}\n",
+                serde_json::json!(executable),
+                serde_json::json!(provider)
+            ),
+        )?;
+        let tokens = sample_tokens();
+        let server_name = tokens.server_name.as_str();
+        let url = tokens.url.as_str();
+        let mode = OAuthCredentialsStoreMode::SecretSpec;
+        let kind = AuthKeyringBackendKind::default();
+        let keyring = DefaultKeyringStore;
+        save_oauth_tokens(server_name, &tokens, mode, kind).await?;
+        assert_eq!(
+            crate::determine_streamable_http_auth_status_from_credentials(
+                server_name,
+                url,
+                /*bearer_token_env_var*/ None,
+                /*http_headers*/ None,
+                /*env_http_headers*/ None,
+                mode,
+                kind,
+            )
+            .await?,
+            Some(crate::McpAuthState::OAuth),
+        );
+        let resolved =
+            resolve_oauth_tokens_from_store_policy(&keyring, server_name, url, mode, kind)?
+                .context("MCP login persisted to SecretSpec")?;
+        let mut rotated = tokens.clone();
+        rotated
+            .token_response
+            .0
+            .set_refresh_token(Some(oauth2::RefreshToken::new("synthetic-rotation".into())));
+        {
+            let _guard = RefreshCredentialLock::acquire_for_server(server_name, url).await?;
+            resolved.store.save_with_refresh_telemetry(
+                &keyring,
+                server_name,
+                Some(&resolved.tokens),
+                &rotated,
+            )?;
+        }
+        assert_eq!(
+            normalized_oauth_credentials(resolved.store.load(&keyring, server_name, url)?.as_ref()),
+            normalized_oauth_credentials(Some(&rotated)),
+        );
+        assert!(delete_oauth_tokens(server_name, url, mode, kind).await?);
+        {
+            let _guard = RefreshCredentialLock::acquire_for_server(server_name, url).await?;
+            assert!(
+                resolved
+                    .store
+                    .save_with_refresh_telemetry(&keyring, server_name, Some(&rotated), &tokens)
+                    .is_err()
+            );
+        }
+        assert_eq!(resolved.store.load(&keyring, server_name, url)?, None);
+        assert!(!fallback_file_path()?.exists());
+        Ok(())
+    }
 
     #[test]
     fn stored_oauth_credentials_ignore_derived_expiration_and_track_token_changes() -> Result<()> {

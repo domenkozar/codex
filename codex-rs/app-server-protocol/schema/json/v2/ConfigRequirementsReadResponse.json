@@ -314,7 +314,8 @@
         "file",
         "keyring",
         "auto",
-        "ephemeral"
+        "ephemeral",
+        "secretSpec"
       ],
       "type": "string"
     },

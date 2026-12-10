@@ -112,7 +112,7 @@ async fn save_publishes_only_persisted_credentials() -> Result<()> {
         save_oauth_tokens_to_file(&fallback)?;
         let store = OAuthCredentialStore::new(
             initial.clone(),
-            authority,
+            authority.clone(),
             keyring.clone(),
             /*oauth_config*/ None,
         );
@@ -356,7 +356,7 @@ async fn keyring_rejection_respects_credential_scope() -> Result<()> {
         authority.save(&keyring, &initial.server_name, &initial)?;
         let store = OAuthCredentialStore::new(
             initial.clone(),
-            authority,
+            authority.clone(),
             keyring.clone(),
             /*oauth_config*/ None,
         );

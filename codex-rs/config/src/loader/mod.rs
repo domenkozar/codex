@@ -145,6 +145,9 @@ const PROJECT_LOCAL_CONFIG_DENYLIST: &[&str] = &[
     "otel",
 ];
 
+const AUTH_CREDENTIAL_STORE_KEYS: &[&str] =
+    &["cli_auth_credentials_store", "mcp_oauth_credentials_store"];
+
 /// To build up the set of admin-enforced constraints, requirements layers are
 /// collected in ascending precedence order, matching config layers, and then
 /// composed with config-style TOML merging plus field-specific handling for
@@ -1137,6 +1140,7 @@ struct ProjectTrustContext {
     user_config_file: AbsolutePathBuf,
     credential_broker: CredentialBrokerProjectState,
     credential_broker_provider_env_keys: Vec<String>,
+    secretspec_credential_store_keys: Vec<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -1638,7 +1642,34 @@ async fn project_trust_context(
         user_config_file: user_config_file.clone(),
         credential_broker,
         credential_broker_provider_env_keys,
+        secretspec_credential_store_keys: AUTH_CREDENTIAL_STORE_KEYS
+            .iter()
+            .copied()
+            .filter(|key| selects_secretspec(merged_config.get(key)))
+            .collect(),
     })
+}
+
+fn selects_secretspec(value: Option<&TomlValue>) -> bool {
+    value.and_then(TomlValue::as_str) == Some("secretspec")
+}
+
+fn sanitize_project_auth_stores(
+    config: &mut TomlValue,
+    secretspec_credential_store_keys: &[&str],
+) -> Vec<String> {
+    let Some(table) = config.as_table_mut() else {
+        return Vec::new();
+    };
+    let mut ignored = Vec::new();
+    for &key in AUTH_CREDENTIAL_STORE_KEYS {
+        if (selects_secretspec(table.get(key)) || secretspec_credential_store_keys.contains(&key))
+            && table.remove(key).is_some()
+        {
+            ignored.push(key.to_string());
+        }
+    }
+    ignored
 }
 
 // Start before managed layers are merged: replaying credential source remaps
@@ -2018,11 +2049,15 @@ async fn discover_project_layers(
                         dot_codex_abs.as_path(),
                     )?;
                 }
-                let ignored_project_config_keys = sanitize_project_config(
+                let mut ignored_project_config_keys = sanitize_project_config(
                     &mut config,
                     trust_context.credential_broker,
                     &trust_context.credential_broker_provider_env_keys,
                 );
+                ignored_project_config_keys.extend(sanitize_project_auth_stores(
+                    &mut config,
+                    &trust_context.secretspec_credential_store_keys,
+                ));
                 if disabled_reason.is_none() && !ignored_project_config_keys.is_empty() {
                     startup_warnings.push(project_ignored_config_keys_warning(
                         &dot_codex_abs,

@@ -575,6 +575,7 @@ class CliAuthCredentialsStoreMode(Enum):
     keyring = "keyring"
     auto = "auto"
     ephemeral = "ephemeral"
+    secret_spec = "secretSpec"
 
 
 class ClientInfo(BaseModel):

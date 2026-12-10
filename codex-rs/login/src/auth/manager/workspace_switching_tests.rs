@@ -30,7 +30,7 @@ fn token(workspace: &str, user: &str, plan: &str) -> String {
     format!("e30.{encoded}.signature")
 }
 
-async fn session(server: &MockServer) -> anyhow::Result<(TempDir, AuthManager, AuthDotJson)> {
+async fn session(server: &MockServer) -> anyhow::Result<(TempDir, Arc<AuthManager>, AuthDotJson)> {
     let home = tempfile::tempdir()?;
     let jwt = token("personal", "user-1", "plus");
     let snapshot = AuthDotJson {
@@ -56,7 +56,7 @@ async fn session(server: &MockServer) -> anyhow::Result<(TempDir, AuthManager, A
         AuthKeyringBackendKind::default(),
     )
     .save(&snapshot)?;
-    let manager = AuthManager::new(
+    let manager = AuthManager::shared(
         home.path().to_path_buf(),
         /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,

@@ -161,6 +161,8 @@ pub enum AuthCredentialsStoreMode {
     Auto,
     /// Store credentials in memory only for the current process.
     Ephemeral,
+    /// Persist credentials with the SecretSpec provider configured in CODEX_HOME.
+    SecretSpec,
 }
 
 /// Local MCP OAuth credential storage policy.
@@ -180,6 +182,8 @@ pub enum OAuthCredentialsStoreMode {
     Keyring,
     /// Skip local MCP OAuth credential storage and login. Use credentials supplied by the host.
     Disabled,
+    /// Persist credentials with the SecretSpec provider configured in CODEX_HOME.
+    SecretSpec,
 }
 
 /// Determine how auth credentials should use keyring-backed storage.

@@ -23,6 +23,7 @@ pub enum StoreMode {
     Auto,
     Keyring,
     Ephemeral,
+    SecretSpec,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, AsRefStr)]
@@ -32,6 +33,7 @@ pub enum Store {
     DirectKeyring,
     Secrets,
     Ephemeral,
+    SecretSpec,
     /// A deletion spanning the selected backend, plaintext fallback, and legacy entries.
     Multiple,
 }
@@ -231,7 +233,10 @@ impl StorageTelemetry {
     fn record_attempt(&mut self, store: Store, outcome: Outcome) {
         self.observation.actual_store = store;
         self.observation.outcome = outcome;
-        if matches!(store, Store::DirectKeyring | Store::Secrets) {
+        if matches!(
+            store,
+            Store::DirectKeyring | Store::Secrets | Store::SecretSpec
+        ) {
             self.observation.secure_outcome = outcome;
             if outcome != Outcome::Error {
                 self.observation.secure_error = "none";
