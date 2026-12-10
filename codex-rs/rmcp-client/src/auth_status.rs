@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use anyhow::Result;
 use codex_exec_server::HttpClient;
+use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_protocol::protocol::McpAuthStatus;
 use futures::FutureExt;
 use http::HeaderMap;
@@ -100,7 +102,9 @@ pub async fn determine_streamable_http_auth_status(
         env_http_headers,
         store_mode,
         keyring_backend_kind,
-    )? {
+    )
+    .await?
+    {
         AuthStatusCheck::Complete(status) => return Ok(status),
         AuthStatusCheck::Discover(default_headers) => default_headers,
     };
@@ -122,7 +126,7 @@ pub async fn determine_streamable_http_auth_status(
 /// Determine authentication status using only configured and stored credentials.
 ///
 /// Returns `None` when determining the status would require OAuth metadata discovery.
-pub fn determine_streamable_http_auth_status_from_credentials(
+pub async fn determine_streamable_http_auth_status_from_credentials(
     server_name: &str,
     url: &str,
     bearer_token_env_var: Option<&str>,
@@ -139,13 +143,15 @@ pub fn determine_streamable_http_auth_status_from_credentials(
         env_http_headers,
         store_mode,
         keyring_backend_kind,
-    )? {
+    )
+    .await?
+    {
         AuthStatusCheck::Complete(status) => Ok(Some(status)),
         AuthStatusCheck::Discover(_) => Ok(None),
     }
 }
 
-fn auth_status_before_discovery(
+async fn auth_status_before_discovery(
     server_name: &str,
     url: &str,
     bearer_token_env_var: Option<&str>,
@@ -167,7 +173,16 @@ fn auth_status_before_discovery(
         return Ok(AuthStatusCheck::Complete(McpAuthState::Unsupported));
     }
 
-    match oauth_token_status(server_name, url, store_mode, keyring_backend_kind)? {
+    let server_name = server_name.to_owned();
+    let url = url.to_owned();
+    let originator = AuthStorageOriginator::current();
+    let token_status = tokio::task::spawn_blocking(move || {
+        originator
+            .sync_scope(|| oauth_token_status(&server_name, &url, store_mode, keyring_backend_kind))
+    })
+    .await
+    .context("MCP OAuth status lookup task failed")??;
+    match token_status {
         StoredOAuthTokenStatus::Usable => {
             return Ok(AuthStatusCheck::Complete(McpAuthState::OAuth));
         }
@@ -485,8 +500,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn disabled_oauth_store_reports_host_credentials_without_discovery() -> Result<()> {
+    #[tokio::test]
+    async fn disabled_oauth_store_reports_host_credentials_without_discovery() -> Result<()> {
         let headers = HashMap::from([("Authorization".to_string(), "Bearer host".to_string())]);
         for (env_var, headers, expected) in [
             (None, None, McpAuthState::Unsupported),
@@ -501,7 +516,8 @@ mod tests {
                 /*env_http_headers*/ None,
                 OAuthCredentialsStoreMode::Disabled,
                 AuthKeyringBackendKind::default(),
-            )?;
+            )
+            .await?;
             assert_eq!(status, Some(expected));
         }
         Ok(())

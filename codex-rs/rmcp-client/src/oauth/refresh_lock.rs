@@ -15,6 +15,7 @@ use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 use tokio::time::timeout;
@@ -26,11 +27,25 @@ const REFRESH_LOCK_RETRY_SLEEP: Duration = Duration::from_millis(/*millis*/ 50);
 // WouldBlock contention from a contender that merely started late and observed persisted tokens.
 const LOCK_CONTENTION_EVENT_TARGET: &str = "codex_rmcp_client::oauth::refresh_lock::contention";
 
+#[derive(Clone)]
 pub(crate) struct RefreshCredentialLock {
-    _file: File,
+    _file: Arc<File>,
 }
 
 impl RefreshCredentialLock {
+    /// Keeps the credential locked until storage I/O finishes, even if its awaiter is dropped.
+    pub(crate) async fn run_blocking<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let guard = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            operation()
+        })
+        .await
+    }
+
     pub(crate) async fn acquire_for_server(server_name: &str, url: &str) -> Result<Self> {
         let store_key = super::compute_store_key(server_name, url)?;
         let codex_home = find_codex_home()?;
@@ -96,7 +111,9 @@ impl RefreshCredentialLock {
         })?
         .with_context(|| format!("failed to lock OAuth refresh lock {}", path.display()))?;
 
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: Arc::new(file),
+        })
     }
 }
 

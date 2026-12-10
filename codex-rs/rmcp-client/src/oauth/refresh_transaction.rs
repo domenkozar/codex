@@ -107,7 +107,7 @@ impl OAuthPersistor {
         refresh_request_timeout: Duration,
     ) -> Result<()> {
         debug!("waiting for the MCP OAuth credential transaction lock");
-        let _lock =
+        let credential_lock =
             RefreshCredentialLock::acquire_for_server(&self.inner.server_name, &self.inner.url)
                 .await?;
         debug!("acquired the MCP OAuth credential transaction lock");
@@ -115,11 +115,9 @@ impl OAuthPersistor {
         // Stay on the lifecycle-pinned store. A failure is surfaced rather than falling back and
         // possibly replaying an older rotating refresh token from the other store.
         debug!("rereading authoritative MCP OAuth credentials");
-        let latest = self.inner.credential_store.load(
-            keyring_store,
-            &self.inner.server_name,
-            &self.inner.url,
-        )?;
+        let latest = self
+            .load_for_refresh(keyring_store, &credential_lock)
+            .await?;
 
         // The pre-lock snapshot is only a hint. This locked reread is authoritative, so adopt a
         // winner from another process rather than refreshing its predecessor.
@@ -220,7 +218,13 @@ impl OAuthPersistor {
                     self.inner.server_name
                 ));
                 return self
-                    .recover_after_failed_refresh(keyring_store, &mut guard, &latest, error)
+                    .recover_after_failed_refresh(
+                        keyring_store,
+                        &credential_lock,
+                        &mut guard,
+                        &latest,
+                        error,
+                    )
                     .await;
             }
             Err(_) => {
@@ -233,7 +237,13 @@ impl OAuthPersistor {
                     self.inner.server_name
                 );
                 return self
-                    .recover_after_failed_refresh(keyring_store, &mut guard, &latest, error)
+                    .recover_after_failed_refresh(
+                        keyring_store,
+                        &credential_lock,
+                        &mut guard,
+                        &latest,
+                        error,
+                    )
                     .await;
             }
         };
@@ -246,23 +256,36 @@ impl OAuthPersistor {
         // TODO: Add a bounded persistence retry only if telemetry shows this is common; never
         // silently switch stores or continue with an unpersisted credential.
         debug!("persisting refreshed MCP OAuth credentials to the resolved store");
-        let result = self.inner.credential_store.save_with_refresh_telemetry(
-            keyring_store,
-            &self.inner.server_name,
-            Some(&latest),
-            &refreshed,
-        );
-        if let Err(error) = result {
-            warn!(
-                "failed to persist refreshed MCP OAuth credentials; returning the error and restoring the previous in-process credentials"
-            );
-            install_tokens_in_manager(&mut guard, &latest, self.inner.oauth_config.as_ref())
-                .await
-                .context(
-                    "failed to restore previous OAuth credentials after refresh persistence failed",
+        let inner = self.inner.clone();
+        let storage_keyring = keyring_store.clone();
+        let previous = latest.clone();
+        let result = credential_lock
+            .run_blocking(move || {
+                inner.credential_store.save_with_refresh_telemetry(
+                    &storage_keyring,
+                    &inner.server_name,
+                    Some(&previous),
+                    &refreshed,
                 )?;
-            return Err(error);
-        }
+                Ok(refreshed)
+            })
+            .await
+            .context("MCP OAuth credential save task failed")
+            .and_then(std::convert::identity);
+        let refreshed = match result {
+            Ok(refreshed) => refreshed,
+            Err(error) => {
+                warn!(
+                    "failed to persist refreshed MCP OAuth credentials; returning the error and restoring the previous in-process credentials"
+                );
+                install_tokens_in_manager(&mut guard, &latest, self.inner.oauth_config.as_ref())
+                    .await
+                    .context(
+                        "failed to restore previous OAuth credentials after refresh persistence failed",
+                    )?;
+                return Err(error);
+            }
+        };
 
         // This layer retains RMCP's legacy persistence hook. Install the same merged response
         // (including carried-forward refresh token/scopes) so that hook cannot overwrite durable
@@ -278,9 +301,27 @@ impl OAuthPersistor {
         Ok(())
     }
 
+    async fn load_for_refresh<K: KeyringStore + Clone + 'static>(
+        &self,
+        keyring_store: &K,
+        credential_lock: &RefreshCredentialLock,
+    ) -> Result<Option<StoredOAuthTokens>> {
+        let inner = self.inner.clone();
+        let keyring_store = keyring_store.clone();
+        credential_lock
+            .run_blocking(move || {
+                inner
+                    .credential_store
+                    .load(&keyring_store, &inner.server_name, &inner.url)
+            })
+            .await
+            .context("MCP OAuth credential load task failed")?
+    }
+
     async fn recover_after_failed_refresh<K: KeyringStore + Clone + 'static>(
         &self,
         keyring_store: &K,
+        credential_lock: &RefreshCredentialLock,
         manager: &mut AuthorizationManager,
         previous: &StoredOAuthTokens,
         error: Error,
@@ -293,11 +334,9 @@ impl OAuthPersistor {
 
         // Browser login can finish while the provider request is pending. Reread the pinned
         // authority before prompting, and never delete or overwrite a replacement credential.
-        let replacement = self.inner.credential_store.load(
-            keyring_store,
-            &self.inner.server_name,
-            &self.inner.url,
-        )?;
+        let replacement = self
+            .load_for_refresh(keyring_store, credential_lock)
+            .await?;
         if let Some(replacement) = replacement
             && !token_has_expired(replacement.expires_at)
             && !replacement.client_id.trim().is_empty()

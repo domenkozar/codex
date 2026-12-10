@@ -3170,12 +3170,12 @@ fn tool_catalog_cache_bypasses_remote_sourced_environment_variables() {
     );
 }
 
-#[test]
-fn tool_catalog_cache_bypasses_http_headers_helpers() {
+#[tokio::test]
+async fn tool_catalog_cache_bypasses_http_headers_helpers() {
     let cache = McpToolCatalogCache::default();
     let runtime_context = reusable_server_runtime_context();
     let mut config = reusable_server_config("https://example.com/mcp");
-    let identity = reusable_server_identity("docs", &config, &runtime_context);
+    let identity = reusable_server_identity("docs", &config, &runtime_context).await;
     let context = |config: &McpServerConfig, identity: &McpServerConnectionIdentity| {
         cache.context(
             "docs",
@@ -3203,7 +3203,7 @@ fn tool_catalog_cache_bypasses_http_headers_helpers() {
         unreachable!("expected HTTP transport");
     };
     *http_headers_helper = Some(codex_config::McpHttpHeadersHelper::new("auth-cli headers"));
-    let identity = reusable_server_identity("docs", &config, &runtime_context);
+    let identity = reusable_server_identity("docs", &config, &runtime_context).await;
     assert!(context(&config, &identity).is_none());
 }
 
@@ -3877,7 +3877,7 @@ async fn capture_binding_uses_cache_published_during_optional_startup() {
         serde_json::from_value(serde_json::json!({ "command": "pending-mcp" }))
             .expect("server configuration");
     let cache = McpToolCatalogCache::default();
-    let identity = reusable_server_identity("pending", &server_config, &runtime_context);
+    let identity = reusable_server_identity("pending", &server_config, &runtime_context).await;
     let catalog = |mode| {
         cache.context(
             "pending",
@@ -5385,7 +5385,7 @@ async fn executor_owned_chatgpt_mcp_accepts_only_safe_explicit_authorization() -
         );
         let resolved_environment =
             runtime_context.resolve_server_environment("fake-first-party", remote_server.config());
-        let connection_identity = |keyring_backend_kind| {
+        let connection_identity = async |keyring_backend_kind| {
             McpServerConnectionIdentity::new(
                 "fake-first-party",
                 remote_server,
@@ -5403,9 +5403,10 @@ async fn executor_owned_chatgpt_mcp_accepts_only_safe_explicit_authorization() -
                 ClientMcpExtensions::default(),
                 /*previous_identity*/ None,
             )
+            .await
         };
-        let direct_keyring_identity = connection_identity(AuthKeyringBackendKind::Direct);
-        let secrets_keyring_identity = connection_identity(AuthKeyringBackendKind::Secrets);
+        let direct_keyring_identity = connection_identity(AuthKeyringBackendKind::Direct).await;
+        let secrets_keyring_identity = connection_identity(AuthKeyringBackendKind::Secrets).await;
         assert!(
             direct_keyring_identity.has_same_connection_config(&secrets_keyring_identity),
             "{case}: executor-owned servers must not inspect orchestrator OAuth stores"
@@ -5988,7 +5989,7 @@ fn reusable_server_runtime_context() -> McpRuntimeContext {
     )
 }
 
-pub(crate) fn reusable_server_identity(
+pub(crate) async fn reusable_server_identity(
     server_name: &str,
     config: &McpServerConfig,
     runtime_context: &McpRuntimeContext,
@@ -6012,6 +6013,7 @@ pub(crate) fn reusable_server_identity(
         ClientMcpExtensions::default(),
         /*previous_identity*/ None,
     )
+    .await
 }
 
 async fn manager_with_reusable_ready_server(
@@ -6035,7 +6037,7 @@ async fn manager_with_reusable_ready_server(
             protocol_mode: crate::McpProtocolMode::Legacy,
             startup_readiness: Default::default(),
             connection: Arc::new(McpServerConnection {
-                identity: Some(reusable_server_identity("docs", config, runtime_context)),
+                identity: Some(reusable_server_identity("docs", config, runtime_context).await),
                 client: create_ready_async_managed_client(tools).await,
                 startup_timeout: config
                     .startup_timeout_sec
@@ -6342,11 +6344,8 @@ async fn refreshed_catalog_follows_reused_client_without_mutating_old_bindings()
             .connection,
     )
     .expect("unshared Apps connection");
-    connection.identity = Some(reusable_server_identity(
-        CODEX_APPS_MCP_SERVER_NAME,
-        &config,
-        &runtime_context,
-    ));
+    connection.identity =
+        Some(reusable_server_identity(CODEX_APPS_MCP_SERVER_NAME, &config, &runtime_context).await);
     let client = connection.client().await?;
     // Seed an earlier catalog before capturing the binding under test.
     let startup_tools = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "startup")];
@@ -6491,7 +6490,7 @@ async fn reconciliation_reuses_connection_without_relisting_regular_tools() -> a
             protocol_mode: crate::McpProtocolMode::Legacy,
             startup_readiness: Default::default(),
             connection: Arc::new(McpServerConnection {
-                identity: Some(reusable_server_identity("docs", &config, &runtime_context)),
+                identity: Some(reusable_server_identity("docs", &config, &runtime_context).await),
                 client: AsyncManagedClient {
                     ema_auth: None,
                     client: futures::future::ready(Ok(managed_client)).boxed().shared(),
@@ -6822,11 +6821,11 @@ async fn reconciliation_retries_non_oauth_authentication_failures() {
     assert!(!previous.shares_test_connection_with(&reconciled, "docs"));
 }
 
-#[test]
-fn connection_identity_tracks_only_oauth_credentials_when_oauth_is_active() {
+#[tokio::test]
+async fn connection_identity_tracks_only_oauth_credentials_when_oauth_is_active() {
     let runtime_context = reusable_server_runtime_context();
     for authorization in [None, Some("Bearer configured-token")] {
-        let identity = |oauth: serde_json::Value| {
+        let identity = async |oauth: serde_json::Value| {
             let config: McpServerConfig = serde_json::from_value(serde_json::json!({
                 "url": "http://127.0.0.1:1",
                 "http_headers": authorization.map(|value| HashMap::from([
@@ -6855,6 +6854,7 @@ fn connection_identity_tracks_only_oauth_credentials_when_oauth_is_active() {
                 ClientMcpExtensions::default(),
                 /*previous_identity*/ None,
             )
+            .await
         };
         let original_config = serde_json::json!({
             "client_id": "client",
@@ -6862,8 +6862,8 @@ fn connection_identity_tracks_only_oauth_credentials_when_oauth_is_active() {
             "callback_url": "http://127.0.0.1:12799/callback/original",
             "callback_port": 12799,
         });
-        let original = identity(original_config.clone());
-        assert!(original.has_same_connection_config(&identity(original_config.clone())));
+        let original = identity(original_config.clone()).await;
+        assert!(original.has_same_connection_config(&identity(original_config.clone()).await));
         for (field, value) in [
             ("client_secret", serde_json::json!("new-secret")),
             ("client_id", serde_json::json!("new-client")),
@@ -6871,7 +6871,7 @@ fn connection_identity_tracks_only_oauth_credentials_when_oauth_is_active() {
             let mut changed = original_config.clone();
             changed[field] = value;
             assert_eq!(
-                original.has_same_connection_config(&identity(changed)),
+                original.has_same_connection_config(&identity(changed).await),
                 authorization.is_some(),
             );
         }
@@ -6884,20 +6884,21 @@ fn connection_identity_tracks_only_oauth_credentials_when_oauth_is_active() {
         ] {
             let mut changed = original_config.clone();
             changed[field] = value.clone();
-            assert!(original.has_same_connection_config(&identity(changed)));
+            assert!(original.has_same_connection_config(&identity(changed).await));
 
             let mut callback_only = serde_json::json!({});
             callback_only[field] = value;
             assert!(
                 identity(serde_json::Value::Null)
-                    .has_same_connection_config(&identity(callback_only))
+                    .await
+                    .has_same_connection_config(&identity(callback_only).await)
             );
         }
     }
 }
 
-#[test]
-fn connection_identity_uses_effective_authorization_headers() {
+#[tokio::test]
+async fn connection_identity_uses_effective_authorization_headers() {
     let runtime_context = reusable_server_runtime_context();
     let missing_env_var = format!("CODEX_TEST_UNSET_MCP_AUTHORIZATION_{}", std::process::id());
     assert!(std::env::var_os(&missing_env_var).is_none());
@@ -6921,7 +6922,7 @@ fn connection_identity_uses_effective_authorization_headers() {
             http_headers_helper_env_vars: None,
         };
         let server = EffectiveMcpServer::from_host_config(config);
-        let identity = |keyring_backend_kind, oauth_refresh_mode| {
+        let identity = async |keyring_backend_kind, oauth_refresh_mode| {
             McpServerConnectionIdentity::new(
                 "docs",
                 &server,
@@ -6939,22 +6940,27 @@ fn connection_identity_uses_effective_authorization_headers() {
                 ClientMcpExtensions::default(),
                 /*previous_identity*/ None,
             )
+            .await
         };
 
         assert_eq!(
             identity(AuthKeyringBackendKind::Direct, McpOAuthRefreshMode::Legacy)
-                .has_same_connection_config(&identity(
-                    AuthKeyringBackendKind::Secrets,
-                    McpOAuthRefreshMode::Legacy,
-                )),
+                .await
+                .has_same_connection_config(
+                    &identity(AuthKeyringBackendKind::Secrets, McpOAuthRefreshMode::Legacy,).await
+                ),
             has_authorization,
         );
         assert_eq!(
             identity(AuthKeyringBackendKind::Direct, McpOAuthRefreshMode::Legacy)
-                .has_same_connection_config(&identity(
-                    AuthKeyringBackendKind::Direct,
-                    McpOAuthRefreshMode::Coordinated,
-                )),
+                .await
+                .has_same_connection_config(
+                    &identity(
+                        AuthKeyringBackendKind::Direct,
+                        McpOAuthRefreshMode::Coordinated,
+                    )
+                    .await
+                ),
             has_authorization,
         );
     }
@@ -7340,7 +7346,7 @@ async fn reconciliation_replaces_closed_connections() -> anyhow::Result<()> {
     let mut connected_client = view.connection.client().await?;
     connected_client.client = Arc::clone(&client);
     view.connection = Arc::new(McpServerConnection {
-        identity: Some(reusable_server_identity("docs", &config, &runtime_context)),
+        identity: Some(reusable_server_identity("docs", &config, &runtime_context).await),
         client: AsyncManagedClient {
             ema_auth: None,
             client: futures::future::ready(Ok(connected_client))
@@ -7448,7 +7454,8 @@ async fn reconciliation_reconnects_when_host_plugin_root_changes() {
         ElicitationCapability::default(),
         ClientMcpExtensions::default(),
         /*previous_identity*/ None,
-    );
+    )
+    .await;
     Arc::get_mut(
         &mut previous
             .servers
@@ -7519,7 +7526,7 @@ async fn connection_identity_distinguishes_accounts_with_the_same_token() -> any
         "account-b",
         /*chatgpt_plan_type*/ None,
     )?;
-    let connection_identity = |auth: &CodexAuth| {
+    let connection_identity = async |auth: &CodexAuth| {
         let provider = codex_model_provider::auth_provider_from_auth(auth);
         McpServerConnectionIdentity::new(
             "docs",
@@ -7538,13 +7545,15 @@ async fn connection_identity_distinguishes_accounts_with_the_same_token() -> any
             ClientMcpExtensions::default(),
             /*previous_identity*/ None,
         )
+        .await
     };
 
     assert_eq!(previous_auth, changed_auth);
     assert_eq!(previous_auth.get_token()?, changed_auth.get_token()?);
     assert!(
         !connection_identity(&previous_auth)
-            .has_same_connection_config(&connection_identity(&changed_auth))
+            .await
+            .has_same_connection_config(&connection_identity(&changed_auth).await)
     );
     Ok(())
 }
@@ -7574,7 +7583,7 @@ async fn connection_identity_distinguishes_agent_account_runtime_and_task() -> a
         )
         .await?,
     );
-    let connection_identity = |auth: &CodexAuth| {
+    let connection_identity = async |auth: &CodexAuth| {
         let provider = codex_model_provider::auth_provider_from_auth(auth);
         McpServerConnectionIdentity::new(
             CODEX_APPS_MCP_SERVER_NAME,
@@ -7593,8 +7602,9 @@ async fn connection_identity_distinguishes_agent_account_runtime_and_task() -> a
             ClientMcpExtensions::default(),
             /*previous_identity*/ None,
         )
+        .await
     };
-    let previous_identity = connection_identity(&previous_auth);
+    let previous_identity = connection_identity(&previous_auth).await;
 
     for changed_record in [
         codex_login::auth::AgentIdentityAuthRecord {
@@ -7627,7 +7637,10 @@ async fn connection_identity_distinguishes_agent_account_runtime_and_task() -> a
             .await?,
         );
         assert_eq!(previous_auth, changed_auth);
-        assert!(!previous_identity.has_same_connection_config(&connection_identity(&changed_auth)));
+        assert!(
+            !previous_identity
+                .has_same_connection_config(&connection_identity(&changed_auth).await)
+        );
     }
 
     Ok(())

@@ -62,7 +62,7 @@ fn runtime_context() -> McpRuntimeContext {
     )
 }
 
-fn connection_identity(
+async fn connection_identity(
     server: &EffectiveMcpServer,
     runtime_context: &McpRuntimeContext,
 ) -> McpServerConnectionIdentity {
@@ -83,6 +83,7 @@ fn connection_identity(
         ClientMcpExtensions::default(),
         /*previous_identity*/ None,
     )
+    .await
 }
 
 fn explicit_authorization_server() -> EffectiveMcpServer {
@@ -96,32 +97,32 @@ fn explicit_authorization_server() -> EffectiveMcpServer {
     )
 }
 
-#[test]
-fn connection_identity_does_not_reuse_connections_across_credential_policies() {
+#[tokio::test]
+async fn connection_identity_does_not_reuse_connections_across_credential_policies() {
     let runtime_context = runtime_context();
     let host_server = explicit_authorization_server();
     let executor_server = EffectiveMcpServer::from_config_with_policy(
         host_server.config().clone(),
         McpCredentialPolicy::ExecutorOnly,
     );
-    let host_identity = connection_identity(&host_server, &runtime_context);
-    let executor_identity = connection_identity(&executor_server, &runtime_context);
+    let host_identity = connection_identity(&host_server, &runtime_context).await;
+    let executor_identity = connection_identity(&executor_server, &runtime_context).await;
 
     assert!(
-        host_identity
-            .has_same_connection_config(&connection_identity(&host_server, &runtime_context,))
+        host_identity.has_same_connection_config(
+            &connection_identity(&host_server, &runtime_context,).await
+        )
     );
-    assert!(
-        executor_identity
-            .has_same_connection_config(&connection_identity(&executor_server, &runtime_context,))
-    );
+    assert!(executor_identity.has_same_connection_config(
+        &connection_identity(&executor_server, &runtime_context,).await
+    ));
     assert!(!host_identity.has_same_connection_config(&executor_identity));
     assert!(!executor_identity.has_same_connection_config(&host_identity));
 }
 
 /// Replacing in-process credentials must discard a cached connection to the same URL.
-#[test]
-fn connection_identity_tracks_the_request_auth_provider() -> anyhow::Result<()> {
+#[tokio::test]
+async fn connection_identity_tracks_the_request_auth_provider() -> anyhow::Result<()> {
     struct TestAuth;
     impl crate::McpRequestAuth for TestAuth {
         fn owner_key(&self) -> Result<String, codex_api::AuthError> {
@@ -147,16 +148,16 @@ fn connection_identity_tracks_the_request_auth_provider() -> anyhow::Result<()> 
     let different_provider = server
         .clone()
         .with_request_auth_provider(Some(crate::McpRequestAuthProvider::new(Arc::new(TestAuth))));
-    let identity = connection_identity(&with_provider, &context);
+    let identity = connection_identity(&with_provider, &context).await;
 
-    assert!(identity == connection_identity(&same_provider, &context));
-    assert!(identity != connection_identity(&different_provider, &context));
-    assert!(identity != connection_identity(&server, &context));
+    assert!(identity == connection_identity(&same_provider, &context).await);
+    assert!(identity != connection_identity(&different_provider, &context).await);
+    assert!(identity != connection_identity(&server, &context).await);
     Ok(())
 }
 
-#[test]
-fn executor_connection_identity_does_not_capture_host_environment_values() {
+#[tokio::test]
+async fn executor_connection_identity_does_not_capture_host_environment_values() {
     let runtime_context = runtime_context();
     let host_server = EffectiveMcpServer::from_host_config(
         serde_json::from_value(serde_json::json!({
@@ -172,25 +173,29 @@ fn executor_connection_identity_does_not_capture_host_environment_values() {
     );
 
     assert_eq!(
-        connection_identity(&host_server, &runtime_context).referenced_environment_variables,
+        connection_identity(&host_server, &runtime_context)
+            .await
+            .referenced_environment_variables,
         vec![("PATH".to_string(), std::env::var_os("PATH"))],
     );
     assert_eq!(
-        connection_identity(&executor_server, &runtime_context).referenced_environment_variables,
+        connection_identity(&executor_server, &runtime_context)
+            .await
+            .referenced_environment_variables,
         Vec::new(),
     );
 }
 
-#[test]
-fn tool_catalog_cache_does_not_reuse_catalogs_across_credential_policies() {
+#[tokio::test]
+async fn tool_catalog_cache_does_not_reuse_catalogs_across_credential_policies() {
     let runtime_context = runtime_context();
     let host_server = explicit_authorization_server();
     let executor_server = EffectiveMcpServer::from_config_with_policy(
         host_server.config().clone(),
         McpCredentialPolicy::ExecutorOnly,
     );
-    let host_identity = connection_identity(&host_server, &runtime_context);
-    let executor_identity = connection_identity(&executor_server, &runtime_context);
+    let host_identity = connection_identity(&host_server, &runtime_context).await;
+    let executor_identity = connection_identity(&executor_server, &runtime_context).await;
     let cache = McpToolCatalogCache::default();
     let context = |identity| {
         cache

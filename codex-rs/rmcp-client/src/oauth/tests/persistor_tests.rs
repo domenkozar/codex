@@ -63,6 +63,9 @@ use crate::oauth::refresh_lock::RefreshCredentialLock;
 use crate::oauth::save_oauth_tokens;
 use crate::oauth::save_oauth_tokens_to_file;
 use crate::oauth::stored_oauth_credentials;
+use crate::oauth::test_support::GatedKeyringStore;
+use crate::oauth::test_support::REREAD_TEST_TIMEOUT;
+use crate::oauth::test_support::ReadOutcome;
 use crate::oauth::write_fallback_file;
 use crate::oauth_http_client::OAuthHttpClientAdapter;
 use crate::oauth_http_client::PROACTIVE_REFRESH_TIMEOUT;
@@ -602,6 +605,38 @@ async fn resolved_keyring_read_error_preserves_in_memory_credentials() -> Result
         WrappedOAuthTokenResponse(token_response.expect("manager should retain credentials")),
         initial.token_response
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_refresh_rereads_credentials_off_the_runtime_with_the_lock_held() -> Result<()> {
+    let (_env, _server, initial) = test_context().await?;
+    let (keyring_store, entered, release) = GatedKeyringStore::new(MockKeyringStore::default());
+    let persistor = OAuthPersistor::new(
+        initial.server_name.clone(),
+        initial.url.clone(),
+        Arc::new(TokioMutex::new(authorization_manager_for(&initial).await?)),
+        ResolvedOAuthCredentialStore::keyring(AuthKeyringBackendKind::Direct),
+        Some(initial.clone()),
+        /*oauth_config*/ None,
+    );
+
+    let refresh = tokio::spawn(async move {
+        persistor
+            .refresh_if_needed_in(&keyring_store, Duration::from_secs(/*secs*/ 45))
+            .await
+    });
+    tokio::time::timeout(REREAD_TEST_TIMEOUT, entered).await??;
+    let contender = std::pin::pin!(RefreshCredentialLock::acquire_for_server(
+        &initial.server_name,
+        &initial.url,
+    ));
+    assert!(futures::poll!(contender).is_pending());
+    release.send(ReadOutcome::Stored)?;
+    let error = refresh
+        .await?
+        .expect_err("missing durable credentials should require reauthorization");
+    assert!(is_authentication_required_error(&error));
     Ok(())
 }
 

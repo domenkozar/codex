@@ -212,7 +212,7 @@ impl StoredOAuthCredentialSnapshot {
         self.store_was_contended
     }
 
-    /// Refreshes a runtime snapshot without waiting or discarding its last known authority.
+    /// Refreshes a runtime snapshot, retaining its last known authority during lock contention.
     pub fn for_runtime_refresh(
         previous: Option<&Self>,
         server_name: &str,
@@ -887,20 +887,23 @@ impl OAuthPersistor {
                     )
                 })?;
         let inner = Arc::clone(&self.inner);
-        let current = tokio::task::spawn_blocking(move || {
-            inner
-                .credential_store
-                .load(&DefaultKeyringStore, &inner.server_name, &inner.url)
-        })
-        .await
-        .map_err(|_| {
-            AuthError::CredentialStoreError(
-                "MCP OAuth credential validation task failed".to_string(),
-            )
-        })?
-        .map_err(|_| {
-            AuthError::CredentialStoreError("failed to validate MCP OAuth credentials".to_string())
-        })?;
+        let current = guard
+            .run_blocking(move || {
+                inner
+                    .credential_store
+                    .load(&DefaultKeyringStore, &inner.server_name, &inner.url)
+            })
+            .await
+            .map_err(|_| {
+                AuthError::CredentialStoreError(
+                    "MCP OAuth credential validation task failed".to_string(),
+                )
+            })?
+            .map_err(|_| {
+                AuthError::CredentialStoreError(
+                    "failed to validate MCP OAuth credentials".to_string(),
+                )
+            })?;
         let expected = self.stored_credentials().await;
         let expected = match self.inner.credential_store.backend {
             resolved_store::Backend::File => normalized_file_oauth_credentials(expected.as_ref()),
@@ -953,7 +956,7 @@ impl OAuthPersistor {
     pub(super) async fn persist_with_manager(
         &self,
         manager: &AuthorizationManager,
-        _credential_guard: &RefreshCredentialLock,
+        credential_guard: &RefreshCredentialLock,
     ) -> Result<()> {
         let (client_id, maybe_credentials) = manager.get_credentials().await?;
 
@@ -983,29 +986,44 @@ impl OAuthPersistor {
                     expires_at,
                 };
                 if last_credentials.as_ref() != Some(&stored) {
-                    self.inner.credential_store.save_with_refresh_telemetry(
-                        &DefaultKeyringStore,
-                        &self.inner.server_name,
-                        last_credentials.as_ref(),
-                        &stored,
-                    )?;
+                    let inner = Arc::clone(&self.inner);
+                    let expected = last_credentials.clone();
+                    let stored = credential_guard
+                        .run_blocking(move || -> Result<StoredOAuthTokens> {
+                            inner.credential_store.save_with_refresh_telemetry(
+                                &DefaultKeyringStore,
+                                &inner.server_name,
+                                expected.as_ref(),
+                                &stored,
+                            )?;
+                            Ok(stored)
+                        })
+                        .await
+                        .context("MCP OAuth credential save task failed")??;
                     *last_credentials = Some(stored);
                 }
             }
             None => {
                 let mut last_credentials = self.inner.last_credentials.lock().await;
-                if last_credentials.take().is_some()
-                    && let Err(error) = self.inner.credential_store.delete(
-                        &DefaultKeyringStore,
-                        &self.inner.server_name,
-                        &self.inner.url,
-                    )
-                {
-                    warn!(
-                        server_name = %self.inner.server_name,
-                        error = %error,
-                        "failed to remove MCP OAuth credentials from the resolved store"
-                    );
+                if last_credentials.take().is_some() {
+                    let inner = Arc::clone(&self.inner);
+                    let result = credential_guard
+                        .run_blocking(move || {
+                            inner.credential_store.delete(
+                                &DefaultKeyringStore,
+                                &inner.server_name,
+                                &inner.url,
+                            )
+                        })
+                        .await
+                        .context("MCP OAuth credential removal task failed")?;
+                    if let Err(error) = result {
+                        warn!(
+                            server_name = %self.inner.server_name,
+                            error = %error,
+                            "failed to remove MCP OAuth credentials from the resolved store"
+                        );
+                    }
                 }
             }
         }

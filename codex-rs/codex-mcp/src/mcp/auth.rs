@@ -382,7 +382,8 @@ async fn compute_auth_status(
                     env_http_headers.clone(),
                     store_mode,
                     keyring_backend_kind,
-                )?
+                )
+                .await?
                 .unwrap_or(McpAuthState::Unknown));
             }
             let http_client = runtime_context

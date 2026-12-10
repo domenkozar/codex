@@ -20,6 +20,7 @@ use codex_config::types::OAuthCredentialsStoreMode;
 use codex_connectors::ConnectorRuntimeContextKey;
 use codex_exec_server::Environment;
 use codex_login::CodexAuth;
+use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_rmcp_client::McpOAuthRefreshMode;
 use codex_rmcp_client::McpProtocolMode;
@@ -227,7 +228,7 @@ pub(crate) struct McpServerConnectionIdentity {
 
 impl McpServerConnectionIdentity {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(crate) async fn new(
         server_name: &str,
         server: &EffectiveMcpServer,
         host_plugin_root: Option<&PathUri>,
@@ -283,10 +284,13 @@ impl McpServerConnectionIdentity {
         } else {
             None
         };
-        let oauth_credentials = stored_oauth_url.map_or(Ok(None), |url| {
-            let credential_name = config.oauth_credential_name(server_name);
-            StoredOAuthCredentialSnapshot::for_runtime_refresh(
-                previous_identity.and_then(|previous_identity| {
+        let oauth_credentials = if let Some(url) = stored_oauth_url
+            && store_mode != OAuthCredentialsStoreMode::Disabled
+        {
+            let credential_name = config.oauth_credential_name(server_name).into_owned();
+            let url = url.clone();
+            let previous_credentials = previous_identity
+                .and_then(|previous_identity| {
                     previous_identity
                         .oauth_credentials
                         .as_ref()
@@ -296,17 +300,30 @@ impl McpServerConnectionIdentity {
                             previous_identity.oauth_store
                                 == Some((store_mode, keyring_backend_kind))
                         })
-                }),
-                credential_name.as_ref(),
-                url,
-                store_mode,
-                keyring_backend_kind,
-            )
+                })
+                .cloned();
+            let originator = AuthStorageOriginator::current();
+            tokio::task::spawn_blocking(move || {
+                originator.sync_scope(|| {
+                    StoredOAuthCredentialSnapshot::for_runtime_refresh(
+                        previous_credentials.as_ref(),
+                        &credential_name,
+                        &url,
+                        store_mode,
+                        keyring_backend_kind,
+                    )
+                })
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("MCP OAuth credential lookup task failed"))
+            .and_then(std::convert::identity)
             .map_err(|error| {
                 warn!(server_name, %error, "failed to read stored MCP OAuth credentials");
                 error.to_string()
             })
-        });
+        } else {
+            Ok(None)
+        };
         let local_stdio_fallback_cwd = (config.is_local_environment()
             && matches!(
                 config.transport,

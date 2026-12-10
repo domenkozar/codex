@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 #[tokio::test]
 async fn forced_refresh_replaces_pending_connection_without_interrupting_other_chats() {
     let pool = McpConnectionPool::default();
-    let key = fixture::key(&fixture::context(), &fixture::config());
+    let key = fixture::key(&fixture::context(), &fixture::config()).await;
     let starts = Arc::new(AtomicUsize::new(0));
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());

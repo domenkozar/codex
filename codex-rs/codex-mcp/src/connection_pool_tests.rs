@@ -148,10 +148,10 @@ impl InProcessTransportFactory for TestServer {
     }
 }
 
-pub(crate) fn key(context: &McpRuntimeContext, config: &McpServerConfig) -> ConnectionKey {
+pub(crate) async fn key(context: &McpRuntimeContext, config: &McpServerConfig) -> ConnectionKey {
     ConnectionKey {
         server_name: "test_server".to_string(),
-        identity: reusable_server_identity("test_server", config, context),
+        identity: reusable_server_identity("test_server", config, context).await,
         account: ConnectorRuntimeContextKey::personal(
             /*account_id*/ None, /*chatgpt_user_id*/ None,
         ),
@@ -303,11 +303,11 @@ struct LeasePeer {
 }
 
 impl LeasePeer {
-    fn new() -> Self {
+    async fn new() -> Self {
         let (tx, frames) = mpsc::unbounded_channel();
         Self {
             pool: McpConnectionPool::default(),
-            key: key(&context(), &config()),
+            key: key(&context(), &config()).await,
             transport: LeaseTransport(tx),
             frames,
         }
@@ -363,7 +363,7 @@ impl LeasePeer {
 
 #[tokio::test(start_paused = true)]
 async fn releasing_lease_cancels_pending_call_before_release() {
-    let mut peer = LeasePeer::new();
+    let mut peer = LeasePeer::new().await;
     let (first, first_id) = peer.chat().await;
     let (other, other_id) = peer.chat().await;
     let call = first.call_tool(
@@ -409,7 +409,7 @@ async fn releasing_lease_cancels_pending_call_before_release() {
 
 #[tokio::test(start_paused = true)]
 async fn dropping_lease_outside_runtime_releases_it() {
-    let mut peer = LeasePeer::new();
+    let mut peer = LeasePeer::new().await;
     let (_other, _) = peer.chat().await;
     let (chat, id) = peer.chat().await;
     std::thread::spawn(move || drop(chat)).join().unwrap();
@@ -420,7 +420,7 @@ async fn dropping_lease_outside_runtime_releases_it() {
 
 #[tokio::test(start_paused = true)]
 async fn failed_lease_open_on_a_new_connection_is_timed() {
-    let mut peer = LeasePeer::new();
+    let mut peer = LeasePeer::new().await;
     let attach = peer.attach();
     let _open = peer.next("codex/connection/open").await;
     tokio::time::advance(LEASE_REQUEST_TIMEOUT).await;
@@ -438,7 +438,7 @@ async fn failed_lease_open_on_a_new_connection_is_timed() {
 
 #[tokio::test(start_paused = true)]
 async fn timed_out_open_is_released_after_the_server_acknowledges_it() {
-    let mut peer = LeasePeer::new();
+    let mut peer = LeasePeer::new().await;
     let (_other, _) = peer.chat().await;
     let attach = peer.attach();
     let open = peer.next("codex/connection/open").await;
@@ -463,7 +463,7 @@ async fn timed_out_open_is_released_after_the_server_acknowledges_it() {
 #[tokio::test]
 async fn shared_startup_survives_first_chat_cancellation_and_rejects_released_bindings() {
     let pool = McpConnectionPool::default();
-    let key = key(&context(), &config());
+    let key = key(&context(), &config()).await;
     let server = TestServer::default();
     let starts = Arc::new(AtomicUsize::new(0));
     let started = Arc::new(Notify::new());
@@ -606,7 +606,7 @@ async fn shared_startup_survives_first_chat_cancellation_and_rejects_released_bi
 #[tokio::test]
 async fn callback_during_startup_releases_waiting_chats_without_sharing_authority() {
     let pool = McpConnectionPool::default();
-    let key = key(&context(), &config());
+    let key = key(&context(), &config()).await;
     let starts = Arc::new(AtomicUsize::new(0));
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -739,7 +739,7 @@ async fn callback_during_startup_releases_waiting_chats_without_sharing_authorit
 async fn connection_key_changes_with_the_owner_but_survives_credential_refresh() {
     let manager =
         AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
-    let mut original = key(&context(), &config());
+    let mut original = key(&context(), &config()).await;
     original.auth_state = Some((manager, AuthChangeState::default()));
     let mut refreshed = original.clone();
     refreshed.auth_state.as_mut().unwrap().1.generation += 1;
@@ -752,7 +752,7 @@ async fn connection_key_changes_with_the_owner_but_survives_credential_refresh()
 #[tokio::test(start_paused = true)]
 async fn new_chat_relists_tools_without_invalidating_or_waiting_for_existing_calls() {
     let pool = McpConnectionPool::default();
-    let key = key(&context(), &config());
+    let key = key(&context(), &config()).await;
     let server = TestServer::default();
     let starts = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Notify::new());

@@ -764,7 +764,8 @@ impl McpConnectionSet {
                 previous
                     .and_then(|previous| previous.servers.get(&server_key))
                     .and_then(|view| view.connection.identity.as_ref()),
-            );
+            )
+            .await;
             let expected_protocol_mode = match &configured_config.transport {
                 McpServerTransportConfig::StreamableHttp { .. } => Some(protocol_mode),
                 McpServerTransportConfig::Stdio { .. } => server.stdio_protocol_mode(protocol_mode),
@@ -1180,7 +1181,9 @@ impl McpConnectionSet {
                                         env_http_headers.clone(),
                                         store_mode,
                                         keyring_backend_kind,
-                                    ) {
+                                    )
+                                    .await
+                                    {
                                         Ok(auth_state) => auth_state,
                                         Err(error) => {
                                             warn!(
